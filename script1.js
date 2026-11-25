@@ -1,3 +1,8 @@
+// code api.s is publicly available so dont touch code and if you  want youse code just use no esr
+
+
+
+
 const API_BASE = "https://zobbly.onrender.com";
     window.keywordInteractions = window.keywordInteractions || {};
     window.preferredKeyword = window.preferredKeyword || null;

@@ -3333,7 +3333,7 @@ async function renderReels(container) {
                                 <i class="fa-solid fa-volume-high text-xs"></i>
                             </div>
                         `}
-                        <div class="reel-actions-overlay" style="z-index: 20; bottom: 15px !important;">
+                        <div class="reel-actions-overlay" style="z-index: 20; bottom: 80px !important;">
                             <div class="flex flex-col items-center mb-4" onclick="toggleReelLike('${p._id}')">
                                 <i class="fa-solid fa-heart text-3xl transition-transform active:scale-150 ${isLiked ? 'text-red-500' : 'text-white'}" id="rlike-icon-${p._id}"></i>
                                 <span class="text-xs font-bold shadow-sm" id="rlike-cnt-${p._id}">${p.likes?.length || 0}</span>
@@ -3353,7 +3353,7 @@ async function renderReels(container) {
                                 <span class="text-[9px] font-bold hidden" id="dl-perc-${p._id}">0%</span>
                             </div>
                         </div>
-                        <div class="reel-info-overlay" style="z-index: 20; bottom: 15px !important;">
+                        <div class="reel-info-overlay" style="z-index: 20; bottom: 80px !important;">
                             <div class="flex items-center gap-2 mb-2">
                                 <img src="${p.userId?.photo || 'https://placehold.co/40'}" loading="lazy" decoding="async"
                                     class="w-10 h-10 rounded-full border-2 border-white object-cover cursor-pointer" 
@@ -3371,7 +3371,7 @@ async function renderReels(container) {
                             ${isLongText ? `<button onclick="toggleSeeMore('reel-text-${p._id}', this)" class="text-white/80 text-[10px] font-bold mt-1 hover:underline">See more...</button>` : ''}
                         </div>
                         ${!isYouTube ? `
-                        <div class="absolute bottom-0 left-0 w-full h-1 bg-gray-800/50 z-40 cursor-pointer group" onclick="seekReel(event, '${p._id}')">
+                        <div class="absolute bottom-[64px] left-0 w-full h-1 bg-gray-800/50 z-40 cursor-pointer group" onclick="seekReel(event, '${p._id}')">
                             <div id="prog-bar-${p._id}" class="h-full bg-white w-0 transition-all duration-100 relative">
                                 <div class="absolute right-0 top-1/2 -translate-y-1/2 w-3 h-3 bg-white rounded-full"></div>
                             </div>

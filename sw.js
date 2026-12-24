@@ -3,14 +3,14 @@
 // - Images & Thumbnails: Cache-First (zero re-download on reopen, max 250 entries)
 // - API / Socket.IO: Bypass (managed by ZobblyCache delta sync & hard-delete purge)
 
-const SHELL_CACHE = 'zobbly-shell-v1';
+const SHELL_CACHE = 'zobbly-shell-v2';
 const MEDIA_CACHE = 'zobbly-media-v1';
 const MAX_MEDIA_ENTRIES = 250;
 
 const SHELL_URLS = [
     './',
     './index.html',
-    './script1.js?v=184'
+    './script1.js?v=185'
 ];
 
 self.addEventListener('install', (event) => {

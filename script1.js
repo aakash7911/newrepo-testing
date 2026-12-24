@@ -4,6 +4,220 @@
 
 
 const API_BASE = "https://zobbly.onrender.com";
+
+// ===================================================================
+// ⚡ ZOBBLY INSTANT PERSISTENT CACHE (Instagram-style IndexedDB)
+// - Persists feed, reels, chats, notifications, profiles, classes
+// - Supports instant startup rendering + background server sync
+// - Hard-purges deleted records across ALL caches immediately
+// ===================================================================
+window.ZobblyCache = (function() {
+    const mem = new Map();
+    const hasForage = () => typeof localforage !== 'undefined' && localforage && typeof localforage.getItem === 'function';
+    const uid = () => localStorage.getItem("userId") || "anon";
+    const key = (name) => `zc_${uid()}_${name}`;
+
+    async function get(name, fallback = null) {
+        const k = key(name);
+        if (mem.has(k)) return mem.get(k);
+        if (!hasForage()) return fallback;
+        try {
+            const val = await localforage.getItem(k);
+            if (val !== null && val !== undefined) {
+                mem.set(k, val);
+                return val;
+            }
+        } catch (e) {}
+        return fallback;
+    }
+
+    async function set(name, value) {
+        const k = key(name);
+        mem.set(k, value);
+        if (!hasForage()) return;
+        try {
+            await localforage.setItem(k, value);
+        } catch (e) {}
+    }
+
+    async function remove(name) {
+        const k = key(name);
+        mem.delete(k);
+        if (!hasForage()) return;
+        try {
+            await localforage.removeItem(k);
+        } catch (e) {}
+    }
+
+    async function keysForUser() {
+        const prefix = `zc_${uid()}_`;
+        const allKeys = new Set();
+        mem.forEach((_, k) => { if (k.startsWith(prefix)) allKeys.add(k); });
+        if (hasForage()) {
+            try {
+                const fKeys = await localforage.keys();
+                fKeys.forEach(k => { if (typeof k === 'string' && k.startsWith(prefix)) allKeys.add(k); });
+            } catch (e) {}
+        }
+        return Array.from(allKeys);
+    }
+
+    async function rawGet(k) {
+        if (mem.has(k)) return mem.get(k);
+        if (!hasForage()) return null;
+        try { return await localforage.getItem(k); } catch (e) { return null; }
+    }
+
+    async function rawSet(k, v) {
+        mem.set(k, v);
+        if (!hasForage()) return;
+        try { await localforage.setItem(k, v); } catch (e) {}
+    }
+
+    // Hard-purge a deleted post from EVERY local cache + memory + DOM
+    async function removePost(postId) {
+        if (!postId) return;
+        const pid = String(postId);
+        if (Array.isArray(window.allPosts)) {
+            window.allPosts = window.allPosts.filter(p => p && String(p._id) !== pid);
+        }
+        if (Array.isArray(window.mySavedClasses)) {
+            window.mySavedClasses = window.mySavedClasses.filter(p => p && String(p._id) !== pid);
+        }
+        if (typeof mySavedClasses !== 'undefined' && Array.isArray(mySavedClasses)) {
+            mySavedClasses = mySavedClasses.filter(p => p && String(p._id) !== pid);
+        }
+        if (Array.isArray(window.myPlaylists)) {
+            window.myPlaylists = window.myPlaylists
+                .map(pl => ({ ...pl, posts: (pl.posts || []).filter(id => String(id?._id || id) !== pid) }))
+                .filter(pl => pl._id === 'pl_default' || pl.posts.length > 0);
+        }
+
+        const userKeys = await keysForUser();
+        await Promise.all(userKeys.map(async (k) => {
+            if (k.endsWith('_feed') || k.endsWith('_feed_all') || k.endsWith('_reels')) {
+                const list = await rawGet(k);
+                if (Array.isArray(list)) {
+                    const next = list.filter(p => p && String(p._id) !== pid);
+                    if (next.length !== list.length) await rawSet(k, next);
+                }
+            } else if (k.includes('_profile_')) {
+                const data = await rawGet(k);
+                if (data && Array.isArray(data.posts)) {
+                    const next = data.posts.filter(p => p && String(p._id) !== pid);
+                    if (next.length !== data.posts.length) await rawSet(k, { ...data, posts: next });
+                }
+            } else if (k.endsWith('_classes')) {
+                const data = await rawGet(k);
+                if (data) {
+                    const nextSaved = Array.isArray(data.saved) ? data.saved.filter(p => p && String(p._id) !== pid) : [];
+                    const nextPls = Array.isArray(data.playlists)
+                        ? data.playlists
+                            .map(pl => ({ ...pl, posts: (pl.posts || []).filter(id => String(id?._id || id) !== pid) }))
+                            .filter(pl => pl._id === 'pl_default' || pl.posts.length > 0)
+                        : [];
+                    await rawSet(k, { saved: nextSaved, playlists: nextPls });
+                }
+            } else if (k.endsWith('_notifs')) {
+                const list = await rawGet(k);
+                if (Array.isArray(list)) {
+                    const next = list.filter(n => n && String(n.relatedId) !== pid);
+                    if (next.length !== list.length) await rawSet(k, next);
+                }
+            }
+        }));
+
+        // Remove from DOM if currently visible
+        [`post-container-${pid}`, `post-wrapper-${pid}`, `comments-${pid}`, `reel-${pid}`, `class-item-${pid}`, `link-item-${pid}`].forEach(domId => {
+            const el = document.getElementById(domId);
+            if (el) el.remove();
+        });
+    }
+
+    async function removeComment(postId, commentId) {
+        if (!postId || !commentId) return;
+        const pid = String(postId), cid = String(commentId);
+        const strip = (p) => {
+            if (!p || String(p._id) !== pid || !Array.isArray(p.comments)) return p;
+            return { ...p, comments: p.comments.filter(c => c && String(c._id) !== cid) };
+        };
+        if (Array.isArray(window.allPosts)) window.allPosts = window.allPosts.map(strip);
+        const userKeys = await keysForUser();
+        await Promise.all(userKeys.map(async (k) => {
+            if (k.endsWith('_feed') || k.endsWith('_feed_all') || k.endsWith('_reels')) {
+                const list = await rawGet(k);
+                if (Array.isArray(list)) await rawSet(k, list.map(strip));
+            } else if (k.includes('_profile_')) {
+                const data = await rawGet(k);
+                if (data && Array.isArray(data.posts)) await rawSet(k, { ...data, posts: data.posts.map(strip) });
+            }
+        }));
+        const el = document.getElementById(`comment-item-${cid}`);
+        if (el) el.remove();
+    }
+
+    async function removeNotification(notifId) {
+        if (!notifId) return;
+        const nid = String(notifId);
+        const list = await get('notifs');
+        if (Array.isArray(list)) {
+            await set('notifs', list.filter(n => n && String(n._id) !== nid));
+        }
+        const el = document.getElementById(`notif-item-${nid}`);
+        if (el) el.remove();
+    }
+
+    async function removeMessage(otherId, msgId) {
+        if (!otherId || !msgId) return;
+        const mid = String(msgId);
+        if (Array.isArray(window.lastServerMsgs) && String(activeChatUser) === String(otherId)) {
+            window.lastServerMsgs = window.lastServerMsgs.filter(m => m && String(m._id) !== mid);
+        }
+        const list = await get(`msgs_${otherId}`);
+        if (Array.isArray(list)) {
+            await set(`msgs_${otherId}`, list.filter(m => m && String(m._id) !== mid));
+        }
+    }
+
+    async function clearChat(otherId) {
+        if (!otherId) return;
+        if (String(activeChatUser) === String(otherId)) {
+            window.lastServerMsgs = [];
+            window.pendingMessages = [];
+            window.lastRenderedChatState = '';
+        }
+        await remove(`msgs_${otherId}`);
+        const notifs = await get('notifs');
+        if (Array.isArray(notifs)) {
+            await set('notifs', notifs.filter(n => {
+                if (!n || n.type !== 'message') return true;
+                const senderId = (n.sender && n.sender._id) ? n.sender._id : n.sender;
+                return String(senderId) !== String(otherId);
+            }));
+        }
+    }
+
+    async function purgeAll() {
+        mem.clear();
+        if (hasForage()) {
+            try { await localforage.clear(); } catch (e) {}
+        }
+        if (typeof caches !== 'undefined' && caches.keys) {
+            try {
+                const names = await caches.keys();
+                await Promise.all(names.map(n => caches.delete(n)));
+            } catch (e) {}
+        }
+        window.allPosts = [];
+        window.lastServerMsgs = [];
+        window.pendingMessages = [];
+        window.lastRenderedChatState = '';
+        try { sessionStorage.removeItem('deletedPosts'); } catch (e) {}
+    }
+
+    return { get, set, remove, removePost, removeComment, removeNotification, removeMessage, clearChat, purgeAll };
+})();
+
     window.keywordInteractions = window.keywordInteractions || {};
     window.preferredKeyword = window.preferredKeyword || null;
     window.trackInteraction = function(postId) {
@@ -18,9 +232,6 @@ const API_BASE = "https://zobbly.onrender.com";
                 if (window.keywordInteractions[key] >= 3 && !window.preferredKeyword) {
                     window.preferredKeyword = key;
                     console.log("Preferred keyword set to:", key);
-                    if (document.getElementById('feed-container')) {
-                        renderView('feed');
-                    }
                 }
             });
         }
@@ -36,12 +247,48 @@ const API_BASE = "https://zobbly.onrender.com";
             globalSocket.emit("register", userId);
             
             globalSocket.on("receiveMessage", async (newMessage) => {
-                console.log("Got a new message instantly!", newMessage);
+                if (!newMessage) return;
+                const otherId = newMessage.senderId === userId ? newMessage.receiverId : newMessage.senderId;
+                // Persist message immediately in local cache
+                const cached = (await ZobblyCache.get(`msgs_${otherId}`)) || [];
+                if (!cached.some(m => m._id === newMessage._id)) {
+                    cached.push(newMessage);
+                    await ZobblyCache.set(`msgs_${otherId}`, cached);
+                }
                 if (activeChatUser && (newMessage.senderId === activeChatUser || newMessage.receiverId === activeChatUser)) {
                     if (!window.lastServerMsgs) window.lastServerMsgs = [];
-                    const exists = window.lastServerMsgs.some(m => m._id === newMessage._id);
-                    if (!exists) {
+                    if (!window.lastServerMsgs.some(m => m._id === newMessage._id)) {
                         window.lastServerMsgs.push(newMessage);
+                        await renderMsgsFromCacheAndPending(true);
+                    }
+                }
+            });
+
+            // Real-time synchronized deletes across devices & local caches
+            globalSocket.on("postDeleted", async ({ postId }) => {
+                if (postId) await ZobblyCache.removePost(postId);
+            });
+            globalSocket.on("commentDeleted", async ({ postId, commentId }) => {
+                if (postId && commentId) await ZobblyCache.removeComment(postId, commentId);
+            });
+            globalSocket.on("notificationDeleted", async ({ id }) => {
+                if (id) await ZobblyCache.removeNotification(id);
+            });
+            globalSocket.on("messageDeleted", async ({ id, senderId, receiverId }) => {
+                const otherId = senderId === userId ? receiverId : senderId;
+                if (id && otherId) {
+                    await ZobblyCache.removeMessage(otherId, id);
+                    if (isChatOpen && String(activeChatUser) === String(otherId)) {
+                        window.lastRenderedChatState = '';
+                        await renderMsgsFromCacheAndPending();
+                    }
+                }
+            });
+            globalSocket.on("chatCleared", async ({ userA, userB }) => {
+                const otherId = userA === userId ? userB : userA;
+                if (otherId) {
+                    await ZobblyCache.clearChat(otherId);
+                    if (isChatOpen && String(activeChatUser) === String(otherId)) {
                         await renderMsgsFromCacheAndPending(true);
                     }
                 }
@@ -494,7 +741,7 @@ window.onload = function() {
             } catch(e) { showToast("Error"); }
             finally { setBtnLoading('resetPassBtn', false); }
         },
-        logout: () => { localStorage.clear(); location.reload(); }
+        logout: async () => { await ZobblyCache.purgeAll(); localStorage.clear(); sessionStorage.clear(); location.reload(); }
     }, 
     notifications: {
         getAll: async () => {
@@ -518,7 +765,8 @@ window.onload = function() {
         user: {
             getShareFreq: async () => (await fetch(`${API_BASE}/api/user/get-share-freq`, { headers: getHeaders() })).json(),
             updateShareFreq: async (targetUserId) => { await fetch(`${API_BASE}/api/user/update-share-freq`, { method: "POST", headers: getHeaders(), body: JSON.stringify({ targetUserId }) }); },
-            getProfile: async (id) => (await fetch(`${API_BASE}/api/user/profile/${id}?t=${Date.now()}`)).json(),
+            getProfile: async (id) => (await fetch(`${API_BASE}/api/user/profile/${id}`)).json(),
+            getStatus: async (id) => (await fetch(`${API_BASE}/api/user/status/${id}`)).json(),
             getFollowers: async (id) => (await fetch(`${API_BASE}/api/user/followers/${id}?t=${Date.now()}`, { headers: getHeaders() })).json(),
             getFollowing: async (id) => (await fetch(`${API_BASE}/api/user/following/${id}?t=${Date.now()}`, { headers: getHeaders() })).json(),
             follow: async (id) => (await fetch(`${API_BASE}/api/user/follow/${id}`, { method: "PUT", headers: getHeaders() })).json(),
@@ -574,36 +822,60 @@ window.onload = function() {
         },
         feed: {
             create: async(fd) => fetch(`${API_BASE}/api/posts/create`, {method:"POST", headers: { "x-auth-token": localStorage.getItem("token") }, body:fd}),
-            getAll: async() => {
-                let url = `${API_BASE}/api/posts?t=${new Date().getTime()}`;
-                if (window.preferredKeyword) {
-                    url += `&preferredKeyword=${encodeURIComponent(window.preferredKeyword)}`;
-                }
+            getSingle: async(id) => {
+                const res = await fetch(`${API_BASE}/api/posts/${id}`, { headers: getHeaders() });
+                if (res.status === 404) return null;
+                if (!res.ok) throw new Error("Post fetch failed");
+                return await res.json();
+            },
+            getAll: async(params = {}) => {
+                const qs = new URLSearchParams();
+                if (window.preferredKeyword) qs.set('preferredKeyword', window.preferredKeyword);
+                if (params.type) qs.set('type', params.type);
+                if (params.limit) qs.set('limit', String(params.limit));
+                if (params.skip) qs.set('skip', String(params.skip));
+                const query = qs.toString();
+                const url = `${API_BASE}/api/posts${query ? '?' + query : ''}`;
                 const res = await fetch(url, {headers: getHeaders()});
                 if(!res.ok) throw new Error("Feed Error");
-                let data = await res.json();
-                let deleted = JSON.parse(sessionStorage.getItem('deletedPosts') || '[]');
-                data = data.filter(p => !deleted.includes(p._id));
-                window.allPosts = data;
+                const data = await res.json();
+                if (!params.type && !params.limit) {
+                    window.allPosts = data;
+                    ZobblyCache.set('feed_all', data);
+                }
                 return data;
             },
             getMyPosts: async() => {
-                let data = await (await fetch(`${API_BASE}/api/my-posts`, {headers:getHeaders()})).json();
-                let deleted = JSON.parse(sessionStorage.getItem('deletedPosts') || '[]');
-                return data.filter(p => !deleted.includes(p._id));
+                return await (await fetch(`${API_BASE}/api/my-posts`, {headers:getHeaders()})).json();
             },
             like: async(id) => fetch(`${API_BASE}/api/posts/like/${id}`, {method:"PUT", headers:getHeaders()}),
             comment: async(id, text) => fetch(`${API_BASE}/api/posts/comment/${id}`, {method:"POST", headers:getHeaders(), body:JSON.stringify({text})}),
-            delete: async(id) => fetch(`${API_BASE}/api/posts/${id}`, {method:"DELETE", headers:getHeaders()}),
-            deleteComment: async(postId, commentId) => fetch(`${API_BASE}/api/posts/comment/${postId}/${commentId}`, { method: "DELETE", headers: getHeaders() })
+            delete: async(id) => {
+                const res = await fetch(`${API_BASE}/api/posts/${id}`, {method:"DELETE", headers:getHeaders()});
+                if (!res.ok && res.status !== 404) throw new Error("Delete failed");
+                return res;
+            },
+            deleteComment: async(postId, commentId) => {
+                const res = await fetch(`${API_BASE}/api/posts/comment/${postId}/${commentId}`, { method: "DELETE", headers: getHeaders() });
+                if (!res.ok && res.status !== 404) throw new Error("Delete comment failed");
+                return res;
+            }
         },
         chat: {
             search: async (q) => (await fetch(`${API_BASE}/api/search?q=${q}&t=${Date.now()}`, { headers: getHeaders() })).json(),
             send: async (rid, txt) => fetch(`${API_BASE}/api/messages`, { method:"POST", headers:getHeaders(), body:JSON.stringify({receiverId:rid, content:txt}) }),
             upload: async (fd) => fetch(`${API_BASE}/api/messages/upload`, { method: "POST", headers: { "x-auth-token": localStorage.getItem("token") }, body: fd }),
             getHistory: async(id) => (await fetch(`${API_BASE}/api/messages/${id}?t=${Date.now()}`, { headers: getHeaders() })).json(),
-            deleteMsg: async (id) => { await fetch(`${API_BASE}/api/messages/${id}`, { method: "DELETE", headers: getHeaders() }); },
-            clearChat: async (id) => { await fetch(`${API_BASE}/api/messages/clear/${id}`, { method: "DELETE", headers: getHeaders() }); },
+            deleteMsg: async (id) => {
+                const res = await fetch(`${API_BASE}/api/messages/${id}`, { method: "DELETE", headers: getHeaders() });
+                if (!res.ok && res.status !== 404) throw new Error("Delete message failed");
+                return res;
+            },
+            clearChat: async (id) => {
+                const res = await fetch(`${API_BASE}/api/messages/clear/${id}`, { method: "DELETE", headers: getHeaders() });
+                if (!res.ok) throw new Error("Clear chat failed");
+                return res;
+            },
             getConversations: async() => (await fetch(`${API_BASE}/api/chat/conversations?t=${Date.now()}`, { headers: getHeaders() })).json(),
             reactToMsg: async (id, emoji) => fetch(`${API_BASE}/api/messages/react/${id}`, { method:"PUT", headers:getHeaders(), body:JSON.stringify({ emoji }) })
         },
@@ -678,17 +950,14 @@ appScreen.addEventListener('touchstart', (e) => {
             ptrContainer.style.transform = `translateY(20px)`;
             ptrIcon.classList.add('doll-anim');
             try {
-                if (window.AndroidBridge && window.AndroidBridge.clearAppCache) {
-                    window.AndroidBridge.clearAppCache();
-                }
                 if (document.getElementById('nav-feed').classList.contains('nav-active')) {
-                    await renderFeed(document.getElementById('main-content'));
+                    await renderFeed(document.getElementById('main-content'), true);
                 } else if (document.getElementById('nav-jobs').classList.contains('nav-active')) {
                     renderView('jobs');
                 } else if (document.getElementById('nav-profile').classList.contains('nav-active')) {
-                    viewUserProfile(localStorage.getItem("userId"));
+                    viewUserProfile(localStorage.getItem("userId"), true);
                 } else if (document.getElementById('nav-notifs').classList.contains('nav-active')) {
-                    renderView('notifications');
+                    renderNotifications(document.getElementById('main-content'), true);
                 }
             } catch (err) { console.log(err); }
             setTimeout(() => {
@@ -708,10 +977,24 @@ appScreen.addEventListener('touchstart', (e) => {
             document.getElementById('auth-screen').classList.add('hidden-screen');
             document.getElementById('app-screen').classList.remove('hidden-screen');
             initSocketConnection();
-            applyTranslations(); 
-            await updateMyStats();
+            applyTranslations();
+            // Load cached stats immediately so feed opens INSTANTLY with zero blank screen
+            try {
+                const cachedStats = await ZobblyCache.get('my_stats');
+                if (cachedStats) {
+                    myFollowing = cachedStats.following || [];
+                    myBlockedUsers = cachedStats.blockedUsers || [];
+                }
+            } catch(e) {}
+            try { sessionStorage.removeItem('deletedPosts'); } catch(e) {}
             renderView('feed');
-            setInterval(checkNotifs, 10000);
+            // Sync fresh stats in background (non-blocking)
+            updateMyStats();
+            if (!window._notifPollInterval) {
+                window._notifPollInterval = setInterval(() => {
+                    if (!document.hidden && localStorage.getItem("token")) checkNotifs();
+                }, 30000);
+            }
         } else {
             document.getElementById('auth-screen').classList.remove('hidden-screen');
             document.getElementById('app-screen').classList.add('hidden-screen');
@@ -719,9 +1002,14 @@ appScreen.addEventListener('touchstart', (e) => {
     }
     async function updateMyStats() {
         try {
-            const data = await APIService.user.getProfile(localStorage.getItem("userId"));
+            const myId = localStorage.getItem("userId");
+            if (!myId) return;
+            const data = await APIService.user.getProfile(myId);
+            if (!data || !data.user) return;
             myFollowing = data.user.following || [];
             if(data.user.blockedUsers) { myBlockedUsers = data.user.blockedUsers.map(u => (typeof u === 'object' && u._id) ? u._id : u); } else { myBlockedUsers = []; }
+            ZobblyCache.set('my_stats', { following: myFollowing, blockedUsers: myBlockedUsers });
+            ZobblyCache.set(`profile_${myId}`, data);
         } catch(e) { console.log("Stats update error"); }
     }
     async function checkNotifs() {
@@ -974,13 +1262,22 @@ function renderView(view) {
     }
     async function viewSinglePost(postId) {
     const c = document.getElementById('main-content');
-    c.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i></div>';
+    const cachedList = (window.allPosts && window.allPosts.length > 0) ? window.allPosts : ((await ZobblyCache.get('feed_all')) || []);
+    let p = cachedList.find(item => item._id === postId) || null;
+    if (!p) {
+        c.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i></div>';
+    }
     try {
-        const posts = await APIService.feed.getAll();
-        const p = posts.find(item => item._id === postId);
+        const fresh = await APIService.feed.getSingle(postId);
+        if (fresh === null) {
+            await ZobblyCache.removePost(postId);
+            c.innerHTML = '<div class="text-center text-gray-500 mt-10">Post not found or deleted. <br><button onclick="renderView(\'feed\')" class="mt-4 text-purple-600 font-bold">Go to Feed</button></div>';
+            return;
+        }
+        p = fresh;
         const myId = localStorage.getItem("userId");
         if (p) {
-            let html = `<div class="glass-card p-3 mb-4 flex items-center gap-2 fixed top-15 left-0 right-0 mx-auto max-w-md z-30 w-full border-t border-gray-100" style="backdrop-filter: blur(20px);">
+            let html = `<div class="glass-card p-3 mb-4 flex items-center gap-2 fixed top-15 left-0 right-0 mx-auto max-w-md z-30 w-full border-t border-gray-100">
                             <button onclick="renderView('feed')" class="text-sm text-gray-600 hover:text-black bg-gray-100 px-3 py-1.5 rounded-full shadow-sm transition"><i class="fa-solid fa-arrow-left mr-1"></i> ${txt('back')}</button>
                             <h2 class="font-bold text-lg ml-2">${txt('post')}</h2>
                         </div>
@@ -1114,214 +1411,324 @@ function renderView(view) {
     }
     async function deleteComment(postId, commentId) {
         openConfirmModal("Delete Comment?", "Are you sure you want to delete this comment?", async () => {
-            const commentEl = document.getElementById(`comment-item-${commentId}`);
-            if (commentEl) commentEl.remove();
-            const countSpan = document.getElementById(`cmt-cnt-${postId}`);
-            if (countSpan) { let current = parseInt(countSpan.innerText); countSpan.innerText = Math.max(0, current - 1); }
-            try { await APIService.feed.deleteComment(postId, commentId); showToast("Comment Deleted"); } catch(e) { showToast("Error deleting comment"); }
+            try {
+                await APIService.feed.deleteComment(postId, commentId);
+                await ZobblyCache.removeComment(postId, commentId);
+                const countSpan = document.getElementById(`cmt-cnt-${postId}`);
+                if (countSpan) { let current = parseInt(countSpan.innerText); countSpan.innerText = Math.max(0, current - 1); }
+                const rCountSpan = document.getElementById(`rcmt-cnt-${postId}`);
+                if (rCountSpan) { let current = parseInt(rCountSpan.innerText); rCountSpan.innerText = Math.max(0, current - 1); }
+                showToast("Comment Deleted");
+            } catch(e) { showToast("Error deleting comment"); }
         });
     }
-async function renderFeed(c) {
-    const topBar = `<div id="feed-top-bar" class="glass-card p-3 mb-4 flex gap-2 items-center fixed top-[60px] left-0 right-0 mx-auto max-w-md z-30 w-full border-t border-gray-100 transition-transform duration-300" style="backdrop-filter: blur(20px);">
+function buildFeedPostCard(p, myId) {
+    const userName = p.userId.name;
+    const userPhoto = p.userId.photo || "https://placehold.co/50";
+    const userId = p.userId._id;
+    const userUsername = p.userId.username || '';
+    const liked = (p.likes || []).includes(myId);
+    const isMe = userId === myId;
+    const isFollowing = myFollowing.includes(userId);
+    let displayContent = p.content || '';
+    let linkHtml = '';
+    if (p.link) {
+         displayContent = displayContent.replace(p.link, '').trim();
+         linkHtml = generateLinkHtml(p.link);
+    } else {
+        const urlRegex = /(https?:\/\/[^\s]+)/g;
+        const detectedLinks = displayContent.match(urlRegex);
+        if(detectedLinks && detectedLinks.length > 0) {
+              const firstLink = detectedLinks[0];
+              displayContent = displayContent.replace(firstLink, '').trim();
+              linkHtml = generateLinkHtml(firstLink);
+        }
+    }
+    const isLongText = displayContent.length > 120 || (displayContent.match(/\n/g) || []).length > 2;
+    const contentId = `post-content-${p._id}`;
+    const userHandle = p.userId.username ? `@${p.userId.username}` : '';
+    const userCountry = p.userId.country ? `<span class="ml-1 text-[10px] bg-gray-100 px-1.5 py-0.5 rounded text-gray-500"><i class="fa-solid fa-earth-americas"></i> ${p.userId.country}</span>` : '';
+    const mediaUrl = p.video || p.image;
+    const isVideo = p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i));
+    let mediaHtml = '';
+    if (p.images && p.images.length > 0) {
+        if (p.images.length === 1) {
+            mediaHtml = `<img src="${p.images[0]}" loading="lazy" decoding="async" class="w-full rounded-xl mb-3 object-cover max-h-80 shadow-sm mt-2">`;
+        } else {
+            mediaHtml = `
+            <div class="relative w-full rounded-xl mb-3 mt-2 overflow-hidden shadow-sm">
+                <div class="flex overflow-x-auto snap-x snap-mandatory scrollbar-hide hide-scroll-bar" onscroll="updateDots(this, '${p._id}')" style="scrollbar-width: none; -ms-overflow-style: none;">
+                    ${p.images.map((imgUrl) => `
+                        <div class="w-full flex-shrink-0 snap-center relative">
+                            <img src="${imgUrl}" loading="lazy" decoding="async" class="w-full object-cover max-h-80">
+                        </div>
+                    `).join('')}
+                </div>
+                <div id="dots-${p._id}" class="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5 pointer-events-none">
+                    ${p.images.map((_, idx) => `<div class="w-1.5 h-1.5 rounded-full ${idx === 0 ? 'bg-white' : 'bg-white/50'} shadow-sm transition-colors"></div>`).join('')}
+                </div>
+            </div>`;
+        }
+    } else if (mediaUrl) {
+        if (isVideo) {
+            mediaHtml = `
+            <div id="vid-wrap-${p._id}" class="relative w-full rounded-xl mb-3 mt-2 overflow-hidden shadow-sm bg-black group flex items-center justify-center">
+                <button onclick="if(window.toggleCustomFullscreen) window.toggleCustomFullscreen('vid-wrap-${p._id}')" class="absolute top-2 right-2 bg-black/60 hover:bg-black/80 text-white w-8 h-8 rounded-full flex items-center justify-center z-20 shadow-md">
+                    <i class="fa-solid fa-expand"></i>
+                </button>
+                <video src="${mediaUrl}" controls playsinline preload="metadata" class="w-full object-contain max-h-80"></video>
+            </div>`;
+        } else {
+            mediaHtml = `<img src="${mediaUrl}" loading="lazy" decoding="async" class="w-full rounded-xl mb-3 object-cover max-h-80 shadow-sm mt-2">`;
+        }
+    }
+    return `<div id="post-container-${p._id}" data-userid="${userId}" data-post-id="${p._id}" class="post-container glass-card mb-4 p-4 relative transition-all duration-300">
+        <div class="flex justify-between items-start mb-3">
+            <div class="flex items-center gap-3">
+                <img src="${userPhoto}" loading="lazy" decoding="async" class="w-10 h-10 rounded-full object-cover border-2 border-white shadow-sm cursor-pointer" onclick="viewUserProfile('${userId}')">
+                <div>
+                    <h3 class="font-bold text-gray-800 text-sm cursor-pointer hover:underline flex items-center gap-1" onclick="viewUserProfile('${userId}')">
+                        ${userName}
+                        <span class="text-xs text-gray-400 font-normal hidden sm:inline">${userHandle}</span>
+                        ${userCountry}
+                    </h3>
+                    <div class="flex items-center gap-1.5">
+                        <p class="text-[10px] text-gray-500">${p.userId.headline || 'Member'}</p>
+                        <span class="text-[8px] text-gray-300">•</span>
+                        <p class="text-[10px] text-gray-400 font-medium">${formatTimeAgo(p.createdAt || new Date())}</p>
+                    </div>
+                </div>
+            </div>
+            <div class="flex items-center gap-2">
+                ${!isMe ? `<button onclick="toggleFollow('${userId}', this)" class="btn-follow ${isFollowing ? 'btn-following' : 'btn-not-following'}">${isFollowing ? txt('unfollow') : txt('follow')}</button>` : ''}
+                <div class="relative">
+                    <button onclick="document.getElementById('post-menu-${p._id}').classList.toggle('hidden')" class="text-gray-500 hover:text-black p-2"><i class="fa-solid fa-ellipsis-vertical"></i></button>
+                    <div id="post-menu-${p._id}" class="hidden dropdown-menu absolute right-0 top-8 bg-white shadow-xl rounded-lg w-32 z-10 overflow-hidden border">
+                        ${isMe ? `<button onclick="deletePost('${p._id}')" class="w-full text-left p-2 text-sm text-red-600 hover:bg-red-50"><i class="fa-solid fa-trash mr-2"></i>Delete</button>`
+                            : `<button onclick="reportUser('${userId}', '${userUsername}')" class="w-full text-left p-2 text-sm hover:bg-gray-100"><i class="fa-solid fa-flag mr-2"></i>${txt('report')}</button>
+                               <button onclick="blockUser('${userId}', '${userUsername}')" class="w-full text-left p-2 text-sm text-red-600 hover:bg-red-50"><i class="fa-solid fa-ban mr-2"></i>${txt('block')}</button>`}
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div id="${contentId}" class="text-gray-800 mb-2 text-sm whitespace-pre-line break-words ${isLongText ? 'line-clamp-custom' : ''}">${displayContent}</div>
+        ${isLongText ? `<button onclick="toggleSeeMore('${contentId}', this)" class="text-purple-600 text-xs font-bold mb-2 hover:underline">See more...</button>` : ''}
+        ${mediaHtml}
+        ${linkHtml}
+        <div class="flex items-center gap-6 border-t border-gray-200/50 pt-3">
+            <button onclick="toggleLike('${p._id}')" class="flex items-center gap-2 text-sm text-gray-600">
+                <i class="fa-solid fa-heart ${liked?'text-red-500 font-bold':'text-gray-500'}" id="like-icon-${p._id}"></i>
+                <span id="like-cnt-${p._id}">${(p.likes || []).length}</span>
+            </button>
+            <button onclick="toggleComment('${p._id}')" class="flex items-center gap-2 text-gray-500 text-sm">
+                <i class="fa-solid fa-comment"></i>
+                <span id="cmt-cnt-${p._id}">${(p.comments || []).length}</span>
+            </button>
+            <span class="text-[10px] text-gray-400 ml-auto">${new Date(p.createdAt || new Date()).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</span>
+        </div>
+        <div id="comments-${p._id}" class="hidden mt-3 pt-3 border-t border-gray-200/50">
+            <div class="max-h-48 overflow-y-auto mb-2 space-y-3 px-1" id="cmt-list-${p._id}">
+               ${(p.comments || []).map(cm => {
+               const isPostOwner = p.userId && (p.userId._id === myId || p.userId === myId);
+               const isCommentOwner = cm.userId && (cm.userId._id === myId || cm.userId === myId);
+               const canDelete = isPostOwner || isCommentOwner;
+               return `
+                 <div class="flex gap-3 text-xs group" id="comment-item-${cm._id}">
+                    <img src="${cm.userId?.photo || 'https://placehold.co/20'}" loading="lazy" decoding="async" class="w-8 h-8 rounded-full object-cover">
+                        <div class="flex-1 bg-gray-50 p-2 rounded-lg relative">
+                             <div class="flex justify-between items-center mb-1">
+                          <span class="font-bold">${cm.userName || 'User'}</span>
+                  ${canDelete ? `<button onclick="deleteComment('${p._id}', '${cm._id}')" class="text-red-400 hover:text-red-600 transition p-1"><i class="fa-solid fa-trash"></i></button>` : ''}
+                      </div>
+                   <p class="text-gray-600">${cm.text}</p>
+                  </div>
+                </div>`;
+             }).join('')}
+            </div>
+            <div class="flex gap-2 items-center bg-gray-50 p-1.5 rounded-full border">
+                <input id="inp-${p._id}" type="text" class="w-full p-2 text-sm bg-transparent outline-none" placeholder="Write a comment...">
+                <button onclick="postComment('${p._id}')" class="bg-purple-600 text-white w-8 h-8 rounded-full flex items-center justify-center shadow-md hover:bg-purple-700 transition">
+                    <i class="fa-solid fa-paper-plane text-xs"></i>
+                </button>
+            </div>
+        </div>
+    </div>`;
+}
+
+let feedBatchObserver = null;
+function prepareMixedFeedPosts(posts) {
+    const myCountry = localStorage.getItem("userCountry") || "India";
+    const safeBlockedList = (myBlockedUsers || []).map(u => (typeof u === 'object' && u._id) ? u._id : u);
+    let feedOnlyPosts = (posts || []).filter(p => p && p.category !== 'reel' && p.category !== 'youtube_reel');
+    let preferredCategories = [];
+    try { preferredCategories = JSON.parse(localStorage.getItem('preferredCategories')) || []; } catch(e) {}
+    let validPosts = feedOnlyPosts.filter(p => {
+        if (!p.userId) return false;
+        const pUserId = p.userId._id || p.userId;
+        return !safeBlockedList.includes(pUserId);
+    });
+    validPosts.forEach(p => {
+        p.matchScore = 0;
+        if (preferredCategories.length > 0 && p.content) {
+            let contentLower = p.content.toLowerCase();
+            preferredCategories.forEach(cat => { if (contentLower.includes(cat)) p.matchScore++; });
+        }
+    });
+    let localPosts = validPosts.filter(p => p.userId.country === myCountry);
+    let globalPosts = validPosts.filter(p => p.userId.country !== myCountry);
+    localPosts.sort((a,b) => (b.matchScore - a.matchScore) || (new Date(b.createdAt || 0) - new Date(a.createdAt || 0)));
+    globalPosts.sort((a,b) => (b.matchScore - a.matchScore) || (new Date(b.createdAt || 0) - new Date(a.createdAt || 0)));
+    return [...localPosts, ...globalPosts];
+}
+
+function mountFeedList(c, mixedPosts) {
+    if (feedBatchObserver) { feedBatchObserver.disconnect(); feedBatchObserver = null; }
+    const myId = localStorage.getItem("userId");
+    let listWrap = document.getElementById('feed-posts-list');
+    if (!listWrap) {
+        listWrap = document.createElement('div');
+        listWrap.id = 'feed-posts-list';
+        c.appendChild(listWrap);
+    }
+    const existingSentinel = document.getElementById('feed-sentinel');
+    if (existingSentinel) existingSentinel.remove();
+
+    if (!mixedPosts || mixedPosts.length === 0) {
+        listWrap.innerHTML = `<div class="text-center text-gray-500 mt-10"><p>${txt('noPosts')}</p></div>`;
+        return;
+    }
+
+    const CHUNK = 12;
+    let renderedCount = 0;
+    listWrap.innerHTML = '';
+
+    const appendNextBatch = () => {
+        const slice = mixedPosts.slice(renderedCount, renderedCount + CHUNK);
+        if (slice.length === 0) {
+            const s = document.getElementById('feed-sentinel');
+            if (s) s.remove();
+            if (feedBatchObserver) { feedBatchObserver.disconnect(); feedBatchObserver = null; }
+            return;
+        }
+        listWrap.insertAdjacentHTML('beforeend', slice.map(p => buildFeedPostCard(p, myId)).join(''));
+        renderedCount += slice.length;
+        observeFeedVideos();
+        if (renderedCount >= mixedPosts.length) {
+            const s = document.getElementById('feed-sentinel');
+            if (s) s.remove();
+            if (feedBatchObserver) { feedBatchObserver.disconnect(); feedBatchObserver = null; }
+        }
+    };
+
+    appendNextBatch();
+
+    if (renderedCount < mixedPosts.length) {
+        const sentinel = document.createElement('div');
+        sentinel.id = 'feed-sentinel';
+        sentinel.className = 'h-20 w-full flex items-center justify-center text-xs text-gray-400';
+        sentinel.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i> Loading more...';
+        c.appendChild(sentinel);
+        feedBatchObserver = new IntersectionObserver((entries) => {
+            if (entries.some(e => e.isIntersecting)) {
+                appendNextBatch();
+            }
+        }, { rootMargin: '400px' });
+        feedBatchObserver.observe(sentinel);
+    } else {
+        c.insertAdjacentHTML('beforeend', `<div class="h-24 w-full"></div>`);
+    }
+    applyTranslations();
+}
+
+async function renderFeed(c, forceRefresh = false) {
+    const topBar = `<div id="feed-top-bar" class="glass-card p-3 mb-4 flex gap-2 items-center fixed top-[60px] left-0 right-0 mx-auto max-w-md z-30 w-full border-t border-gray-100 transition-transform duration-300">
                         <button onclick="document.getElementById('postModal').classList.remove('hidden')" class="w-10 h-10 bg-gradient-to-r from-purple-50 to-pink-500 rounded-full flex-shrink-0 flex items-center justify-center text-white shadow-md active:scale-95 transition"><i class="fa-solid fa-pen-nib"></i></button>
                         <div class="flex-1 relative">
                             <input id="feedSearchInput" type="text" placeholder="${txt('search')}..." class="w-full bg-white/50 border border-gray-200 rounded-full px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-purple-400 transition" onkeypress="handleEnterSearch(event)">
                         </div>
                         <button onclick="searchUsersFromFeed()" class="w-10 h-10 bg-gray-100 text-purple-600 rounded-full flex-shrink-0 flex items-center justify-center shadow-sm hover:bg-purple-100 transition"><i class="fa-solid fa-magnifying-glass"></i></button>
                     </div>
-                    <div style="height: 60px;"></div>`;
-    c.innerHTML = topBar + `
-        <div id="feed-loader" class="flex flex-col justify-center items-center py-16 w-full">
-            <lottie-player 
-                src="https://aakash7911.github.io/cat_animation.json/" 
-                background="transparent" 
-                speed="1" 
-                style="width: 150px; height: 150px;" 
-                loop 
-                autoplay>
-            </lottie-player>
-            <p class="text-sm text-gray-400 font-medium mt-2 animate-pulse">Loading your feed...</p>
-        </div>
-    `;
+                    <div style="height: 60px;"></div>
+                    <div id="feed-sync-banner" class="hidden text-center text-[11px] font-bold text-purple-700 bg-purple-50 border border-purple-100 py-1.5 px-3 rounded-full mx-auto w-max mb-3 cursor-pointer shadow-sm">New posts available • Tap to refresh</div>`;
+
+    // 1. Show cached feed INSTANTLY (Instagram-like zero-wait startup)
+    const cachedPosts = await ZobblyCache.get('feed');
+    if (window.currentActiveView !== 'feed') return;
+    let hadCache = false;
+    let cachedSignature = '';
+
+    if (Array.isArray(cachedPosts) && cachedPosts.length > 0 && !forceRefresh) {
+        hadCache = true;
+        window.allPosts = cachedPosts;
+        const mixedCached = prepareMixedFeedPosts(cachedPosts);
+        cachedSignature = mixedCached.map(p => `${p._id}:${(p.likes||[]).length}:${(p.comments||[]).length}`).join('|');
+        c.innerHTML = topBar;
+        mountFeedList(c, mixedCached);
+    } else if (!document.getElementById('feed-posts-list')) {
+        c.innerHTML = topBar + `
+            <div id="feed-loader" class="flex flex-col justify-center items-center py-16 w-full">
+                <lottie-player 
+                    src="https://aakash7911.github.io/cat_animation.json/" 
+                    background="transparent" 
+                    speed="1" 
+                    style="width: 150px; height: 150px;" 
+                    loop 
+                    autoplay>
+                </lottie-player>
+                <p class="text-sm text-gray-400 font-medium mt-2 animate-pulse">Loading your feed...</p>
+            </div>
+        `;
+    }
+
+    // 2. Sync fresh data from server in background (server is single source of truth)
     try {
-        let posts = await APIService.feed.getAll();
+        const freshPosts = await APIService.feed.getAll();
+        // Save fresh server truth to IndexedDB immediately (purges any server-deleted items!)
+        await ZobblyCache.set('feed', freshPosts);
+        await ZobblyCache.set('feed_all', freshPosts);
+        const freshReels = freshPosts.filter(p => p && (p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i)) || p.category === 'youtube_reel' || p.category === 'reel'));
+        await ZobblyCache.set('reels', freshReels);
+        window.allPosts = freshPosts;
+
         if (window.currentActiveView !== 'feed') return;
         const loader = document.getElementById('feed-loader');
         if (loader) loader.remove();
-        const myId = localStorage.getItem("userId");
-        const myCountry = localStorage.getItem("userCountry") || "India";
-        const safeBlockedList = (myBlockedUsers || []).map(u => (typeof u === 'object' && u._id) ? u._id : u);
-        if(posts && posts.length > 0) {
-            let feedOnlyPosts = posts.filter(p => p.category !== 'reel' && p.category !== 'youtube_reel');
-            let preferredCategories = [];
-            try {
-                preferredCategories = JSON.parse(localStorage.getItem('preferredCategories')) || [];
-            } catch(e){}
-            let validPosts = feedOnlyPosts.filter(p => { if(!p.userId) return false; const pUserId = p.userId._id || p.userId; return !safeBlockedList.includes(pUserId); });
-            validPosts.forEach(p => {
-                p.matchScore = 0;
-                if (preferredCategories.length > 0 && p.content) {
-                    let contentLower = p.content.toLowerCase();
-                    preferredCategories.forEach(cat => {
-                        if (contentLower.includes(cat)) {
-                            p.matchScore++;
-                        }
-                    });
-                }
+
+        const mixedFresh = prepareMixedFeedPosts(freshPosts);
+        const freshSignature = mixedFresh.map(p => `${p._id}:${(p.likes||[]).length}:${(p.comments||[]).length}`).join('|');
+
+        if (!hadCache || forceRefresh) {
+            mountFeedList(c, mixedFresh);
+        } else if (freshSignature !== cachedSignature) {
+            // Remove any posts that were deleted on the server immediately from DOM
+            const freshIdSet = new Set(freshPosts.map(p => String(p._id)));
+            document.querySelectorAll('#feed-posts-list .post-container').forEach(el => {
+                const pid = el.getAttribute('data-post-id');
+                if (pid && !freshIdSet.has(pid)) el.remove();
             });
-            let localPosts = validPosts.filter(p => p.userId.country === myCountry);
-            let globalPosts = validPosts.filter(p => p.userId.country !== myCountry);
-            localPosts = shuffleArray(localPosts);
-            globalPosts = shuffleArray(globalPosts);
-            localPosts.sort((a,b) => b.matchScore - a.matchScore);
-            globalPosts.sort((a,b) => b.matchScore - a.matchScore);
-            let mixedPosts = [...localPosts, ...globalPosts];
-            if (mixedPosts.length === 0) {
-                 c.insertAdjacentHTML('beforeend', `<div class="text-center text-gray-500 mt-10"><p>${txt('noPosts')}</p></div>`);
+            // If user is near top, update seamlessly; otherwise show subtle pill
+            const appScreenEl = document.getElementById('app-screen');
+            if (!appScreenEl || appScreenEl.scrollTop < 120) {
+                mountFeedList(c, mixedFresh);
             } else {
-                c.insertAdjacentHTML('beforeend', mixedPosts.map(p => {
-                    const userName = p.userId.name;
-                    const userPhoto = p.userId.photo || "https://placehold.co/50";
-                    const userId = p.userId._id;
-                    const userUsername = p.userId.username || '';
-                    const liked = p.likes.includes(myId);
-                    const isMe = userId === myId;
-                    const isFollowing = myFollowing.includes(userId);
-                    let displayContent = p.content || '';
-                    let linkHtml = '';
-                    if (p.link) {
-                         displayContent = displayContent.replace(p.link, '').trim();
-                         linkHtml = generateLinkHtml(p.link);
-                    } else {
-                        const urlRegex = /(https?:\/\/[^\s]+)/g;
-                        const detectedLinks = displayContent.match(urlRegex);
-                        if(detectedLinks && detectedLinks.length > 0) {
-                              const firstLink = detectedLinks[0];
-                              displayContent = displayContent.replace(firstLink, '').trim();
-                              linkHtml = generateLinkHtml(firstLink);
-                        }
-                    }
-                    const isLongText = displayContent.length > 120 || (displayContent.match(/\n/g) || []).length > 2;
-                    const contentId = `post-content-${p._id}`;
-                    const userHandle = p.userId.username ? `@${p.userId.username}` : '';
-                    const userCountry = p.userId.country ? `<span class="ml-1 text-[10px] bg-gray-100 px-1.5 py-0.5 rounded text-gray-500"><i class="fa-solid fa-earth-americas"></i> ${p.userId.country}</span>` : '';
-                    const mediaUrl = p.video || p.image;
-                    const isVideo = p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i));
-                    let mediaHtml = '';
-                    if (p.images && p.images.length > 0) {
-                        if (p.images.length === 1) {
-                            mediaHtml = `<img src="${p.images[0]}" class="w-full rounded-xl mb-3 object-cover max-h-80 shadow-sm mt-2">`;
-                        } else {
-                            mediaHtml = `
-                            <div class="relative w-full rounded-xl mb-3 mt-2 overflow-hidden shadow-sm">
-                                <div class="flex overflow-x-auto snap-x snap-mandatory scrollbar-hide hide-scroll-bar" onscroll="updateDots(this, '${p._id}')" style="scrollbar-width: none; -ms-overflow-style: none;">
-                                    ${p.images.map((imgUrl, idx) => `
-                                        <div class="w-full flex-shrink-0 snap-center relative">
-                                            <img src="${imgUrl}" class="w-full object-cover max-h-80">
-                                        </div>
-                                    `).join('')}
-                                </div>
-                                <div id="dots-${p._id}" class="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5 pointer-events-none">
-                                    ${p.images.map((_, idx) => `<div class="w-1.5 h-1.5 rounded-full ${idx === 0 ? 'bg-white' : 'bg-white/50'} shadow-sm transition-colors"></div>`).join('')}
-                                </div>
-                            </div><style>.hide-scroll-bar::-webkit-scrollbar { display: none; }</style>`;
-                        }
-                    } else if (mediaUrl) {
-                        if (isVideo) {
-                            mediaHtml = `
-                            <div id="vid-wrap-${p._id}" class="relative w-full rounded-xl mb-3 mt-2 overflow-hidden shadow-sm bg-black group flex items-center justify-center">
-                                <button onclick="if(window.toggleCustomFullscreen) window.toggleCustomFullscreen('vid-wrap-${p._id}')" class="absolute top-2 right-2 bg-black/60 hover:bg-black/80 text-white w-8 h-8 rounded-full flex items-center justify-center z-20 shadow-md">
-                                    <i class="fa-solid fa-expand"></i>
-                                </button>
-                                <video src="${mediaUrl}" controls playsinline class="w-full object-contain max-h-80"></video>
-                            </div>`;
-                        } else {
-                            mediaHtml = `<img src="${mediaUrl}" class="w-full rounded-xl mb-3 object-cover max-h-80 shadow-sm mt-2">`;
-                        }
-                    }
-                     return `<div id="post-container-${p._id}" data-userid="${userId}" data-post-id="${p._id}" class="post-container glass-card mb-4 p-4 relative transition-all duration-300">
-                        <div class="flex justify-between items-start mb-3">
-                            <div class="flex items-center gap-3">
-                                <img src="${userPhoto}" class="w-10 h-10 rounded-full object-cover border-2 border-white shadow-sm cursor-pointer" onclick="viewUserProfile('${userId}')">
-                                <div>
-                                    <h3 class="font-bold text-gray-800 text-sm cursor-pointer hover:underline flex items-center gap-1" onclick="viewUserProfile('${userId}')">
-                                        ${userName}
-                                        <span class="text-xs text-gray-400 font-normal hidden sm:inline">${userHandle}</span>
-                                        ${userCountry}
-                                    </h3>
-                                    <div class="flex items-center gap-1.5">
-                                        <p class="text-[10px] text-gray-500">${p.userId.headline || 'Member'}</p>
-                                        <span class="text-[8px] text-gray-300">•</span>
-                                        <p class="text-[10px] text-gray-400 font-medium">${formatTimeAgo(p.createdAt || new Date())}</p>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="flex items-center gap-2">
-                                ${!isMe ? `<button onclick="toggleFollow('${userId}', this)" class="btn-follow ${isFollowing ? 'btn-following' : 'btn-not-following'}">${isFollowing ? txt('unfollow') : txt('follow')}</button>` : ''}
-                                <div class="relative">
-                                    <button onclick="document.getElementById('post-menu-${p._id}').classList.toggle('hidden')" class="text-gray-500 hover:text-black p-2"><i class="fa-solid fa-ellipsis-vertical"></i></button>
-                                    <div id="post-menu-${p._id}" class="hidden dropdown-menu absolute right-0 top-8 bg-white shadow-xl rounded-lg w-32 z-10 overflow-hidden border">
-                                        ${isMe ? `<button onclick="deletePost('${p._id}')" class="w-full text-left p-2 text-sm text-red-600 hover:bg-red-50"><i class="fa-solid fa-trash mr-2"></i>Delete</button>`
-                                            : `<button onclick="reportUser('${userId}', '${userUsername}')" class="w-full text-left p-2 text-sm hover:bg-gray-100"><i class="fa-solid fa-flag mr-2"></i>${txt('report')}</button>
-                                               <button onclick="blockUser('${userId}', '${userUsername}')" class="w-full text-left p-2 text-sm text-red-600 hover:bg-red-50"><i class="fa-solid fa-ban mr-2"></i>${txt('block')}</button>`}
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                        <div id="${contentId}" class="text-gray-800 mb-2 text-sm whitespace-pre-line break-words ${isLongText ? 'line-clamp-custom' : ''}">${displayContent}</div>
-                        ${isLongText ? `<button onclick="toggleSeeMore('${contentId}', this)" class="text-purple-600 text-xs font-bold mb-2 hover:underline">See more...</button>` : ''}
-                        ${mediaHtml} 
-                        ${linkHtml}
-                        <div class="flex items-center gap-6 border-t border-gray-200/50 pt-3">
-                            <button onclick="toggleLike('${p._id}')" class="flex items-center gap-2 text-sm text-gray-600">
-                                <i class="fa-solid fa-heart ${liked?'text-red-500 font-bold':'text-gray-500'}" id="like-icon-${p._id}"></i>
-                                <span id="like-cnt-${p._id}">${p.likes.length}</span>
-                            </button>
-                            <button onclick="toggleComment('${p._id}')" class="flex items-center gap-2 text-gray-500 text-sm">
-                                <i class="fa-solid fa-comment"></i>
-                                <span id="cmt-cnt-${p._id}">${p.comments.length}</span>
-                            </button>
-                            <span class="text-[10px] text-gray-400 ml-auto">${new Date(p.createdAt || new Date()).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</span>
-                        </div>
-                        <div id="comments-${p._id}" class="hidden mt-3 pt-3 border-t border-gray-200/50">
-                            <div class="max-h-48 overflow-y-auto mb-2 space-y-3 px-1" id="cmt-list-${p._id}">
-                               ${p.comments.map(cm => {
-                               const myId = localStorage.getItem("userId");
-                               const isPostOwner = p.userId && (p.userId._id === myId || p.userId === myId);
-                               const isCommentOwner = cm.userId && (cm.userId._id === myId || cm.userId === myId);
-                               const canDelete = isPostOwner || isCommentOwner;
-                               return `
-                                 <div class="flex gap-3 text-xs group" id="comment-item-${cm._id}">
-                                    <img src="${cm.userId?.photo || 'https://placehold.co/20'}" class="w-8 h-8 rounded-full object-cover">
-                                        <div class="flex-1 bg-gray-50 p-2 rounded-lg relative">
-                                             <div class="flex justify-between items-center mb-1">
-                                          <span class="font-bold">${cm.userName || 'User'}</span>
-                                  ${canDelete ? `<button onclick="deleteComment('${p._id}', '${cm._id}')" class="text-red-400 hover:text-red-600 transition p-1"><i class="fa-solid fa-trash"></i></button>` : ''}
-                                      </div>
-                                   <p class="text-gray-600">${cm.text}</p>
-                                  </div>
-                                </div>`;
-                             }).join('')}
-                            </div>
-                            <div class="flex gap-2 items-center bg-gray-50 p-1.5 rounded-full border">
-                                <input id="inp-${p._id}" type="text" class="w-full p-2 text-sm bg-transparent outline-none" placeholder="Write a comment...">
-                                <button onclick="postComment('${p._id}')" class="bg-purple-600 text-white w-8 h-8 rounded-full flex items-center justify-center shadow-md hover:bg-purple-700 transition">
-                                    <i class="fa-solid fa-paper-plane text-xs"></i>
-                                </button>
-                            </div>
-                        </div>
-                    </div>`;
-                }).join(''));
-                c.insertAdjacentHTML('beforeend', `<div class="h-24 w-full"></div>`);
+                const banner = document.getElementById('feed-sync-banner');
+                if (banner) {
+                    banner.classList.remove('hidden');
+                    banner.onclick = () => {
+                        banner.classList.add('hidden');
+                        if (appScreenEl) appScreenEl.scrollTop = 0;
+                        mountFeedList(c, mixedFresh);
+                    };
+                }
             }
-        } else { c.insertAdjacentHTML('beforeend', `<div class="text-center text-gray-500 mt-10"><p>${txt('noPosts')}</p></div>`); }
-    } catch(e) { 
+        }
+    } catch(e) {
         const errLoader = document.getElementById('feed-loader');
         if (errLoader) errLoader.remove();
-        c.insertAdjacentHTML('beforeend', '<p class="text-center text-red-500 text-sm mt-4">Error loading feed.</p>'); 
+        if (!hadCache) {
+            c.insertAdjacentHTML('beforeend', '<p class="text-center text-red-500 text-sm mt-4">Error loading feed. Showing cached data if available.</p>');
+        }
     }
-    observeFeedVideos();
-    applyTranslations();
 }
 let feedObserver = null;
 function observeFeedVideos() {
@@ -1694,25 +2101,16 @@ function trackCategoryFromPost(postId) {
     }
     function deletePost(id) {
         openConfirmModal("Delete Post?", "Are you sure you want to permanently delete this post?", async () => {
-            let deleted = JSON.parse(sessionStorage.getItem('deletedPosts') || '[]');
-            deleted.push(id);
-            sessionStorage.setItem('deletedPosts', JSON.stringify(deleted));
-            if (window.allPosts) {
-                window.allPosts = window.allPosts.filter(p => p._id !== id);
-            }
-            const el = document.getElementById(`post-container-${id}`);
-            if(el) { el.style.transition = "all 0.3s"; el.style.opacity = "0"; setTimeout(() => el.remove(), 300); }
-            const elProf = document.getElementById(`post-wrapper-${id}`);
-            if(elProf) { elProf.style.transition = "all 0.3s"; elProf.style.opacity = "0"; setTimeout(() => elProf.remove(), 300); }
-            const elCmt = document.getElementById(`comments-${id}`);
-            if(elCmt) { elCmt.remove(); }
-            try { 
-                await APIService.feed.delete(id); 
-                showToast("Post Deleted"); 
+            try {
+                await APIService.feed.delete(id);
+                await ZobblyCache.removePost(id);
+                showToast("Post Deleted");
                 if (document.getElementById('single-post-view')) {
-                     renderView('feed');
+                    renderView('feed');
                 }
-            } catch(e) { showToast("Error deleting post"); }
+            } catch(e) {
+                showToast("Error deleting post. Please check internet.");
+            }
         });
     }
     function reportUser(id, username) {
@@ -1794,16 +2192,31 @@ function togglePostMenu(postId, event) {
         targetMenu.classList.remove('hidden');
     }
 }
-    async function viewUserProfile(id) {
+    async function viewUserProfile(id, forceRefresh = false) {
     window.currentActiveView = 'profile';
     const container = document.getElementById('main-content');
-    container.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i></div>';
-    const data = await APIService.user.getProfile(id);
-    if (window.currentActiveView !== 'profile') return;
-    const u = data.user; 
-    let posts = data.posts; 
-    let deleted = JSON.parse(sessionStorage.getItem('deletedPosts') || '[]');
-    posts = posts.filter(p => !deleted.includes(p._id));
+    const cachedData = !forceRefresh ? await ZobblyCache.get(`profile_${id}`) : null;
+    if (cachedData && cachedData.user) {
+        drawUserProfile(container, id, cachedData);
+    } else {
+        container.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i></div>';
+    }
+    try {
+        const data = await APIService.user.getProfile(id);
+        if (data && data.user) {
+            await ZobblyCache.set(`profile_${id}`, data);
+            if (window.currentActiveView !== 'profile') return;
+            drawUserProfile(container, id, data);
+        }
+    } catch (e) {
+        if (!cachedData) {
+            container.innerHTML = '<div class="text-center text-red-500 mt-10">Error loading profile.</div>';
+        }
+    }
+}
+function drawUserProfile(container, id, data) {
+    const u = data.user;
+    let posts = data.posts || [];
     const exps = u.experience || [];
     const myId = localStorage.getItem("userId");
     const isMe = id === myId;
@@ -1811,10 +2224,10 @@ function togglePostMenu(postId, event) {
     const isBlocked = myBlockedUsers.some(b => (typeof b === 'object' ? b._id === id : b === id));
     container.innerHTML = `
         <div id="profile-view" class="glass-card p-6 mb-4 text-center relative overflow-hidden">
-            <button onclick="renderView('feed')" class="absolute top-4 left-4 text-white z-10 bg-black/20 hover:bg-black/40 p-2 rounded-full backdrop-blur-sm transition"><i class="fa-solid fa-arrow-left"></i></button>
-            ${!isMe ? `<div class="absolute top-4 right-4 z-20"><button onclick="document.getElementById('profile-menu').classList.toggle('hidden')" class="text-white bg-black/20 hover:bg-black/40 p-2 rounded-full backdrop-blur-sm transition"><i class="fa-solid fa-ellipsis-vertical"></i></button><div id="profile-menu" class="hidden absolute right-0 top-10 bg-white shadow-xl rounded-lg w-32 overflow-hidden border z-30"><button onclick="blockUser('${u._id}', '${u.username}')" class="w-full text-left p-3 text-sm hover:bg-gray-100 text-red-600 border-b"><i class="fa-solid fa-ban mr-2"></i>${isBlocked ? txt('unblock') : txt('block')}</button><button onclick="reportUser('${u._id}', '${u.username}')" class="w-full text-left p-3 text-sm hover:bg-gray-100 text-gray-700"><i class="fa-solid fa-flag mr-2"></i>${txt('report')}</button></div></div>` : ''}
+            <button onclick="renderView('feed')" class="absolute top-4 left-4 text-white z-10 bg-black/20 hover:bg-black/40 p-2 rounded-full transition"><i class="fa-solid fa-arrow-left"></i></button>
+            ${!isMe ? `<div class="absolute top-4 right-4 z-20"><button onclick="document.getElementById('profile-menu').classList.toggle('hidden')" class="text-white bg-black/20 hover:bg-black/40 p-2 rounded-full transition"><i class="fa-solid fa-ellipsis-vertical"></i></button><div id="profile-menu" class="hidden absolute right-0 top-10 bg-white shadow-xl rounded-lg w-32 overflow-hidden border z-30"><button onclick="blockUser('${u._id}', '${u.username}')" class="w-full text-left p-3 text-sm hover:bg-gray-100 text-red-600 border-b"><i class="fa-solid fa-ban mr-2"></i>${isBlocked ? txt('unblock') : txt('block')}</button><button onclick="reportUser('${u._id}', '${u.username}')" class="w-full text-left p-3 text-sm hover:bg-gray-100 text-gray-700"><i class="fa-solid fa-flag mr-2"></i>${txt('report')}</button></div></div>` : ''}
             <div class="profile-banner absolute top-0 left-0 w-full h-20 bg-gradient-to-r from-purple-400 to-pink-400 opacity-50 transition-all duration-300"></div>
-            <img src="${(u.photo ? u.photo + '?t=' + Date.now() : 'https://placehold.co/100')}" class="relative w-24 h-24 rounded-full mx-auto mb-2 object-cover border-4 border-white shadow-xl" ${isMe ? 'onclick="document.getElementById(\'photoInput\').click()"' : ''}>
+            <img src="${u.photo || 'https://placehold.co/100'}" loading="lazy" decoding="async" class="relative w-24 h-24 rounded-full mx-auto mb-2 object-cover border-4 border-white shadow-xl" ${isMe ? 'onclick="document.getElementById(\'photoInput\').click()"' : ''}>
             ${isMe ? '<input type="file" id="photoInput" class="hidden" onchange="APIService.user.uploadPhoto(this.files[0])">' : ''}
             <h1 class="text-2xl font-black text-gray-800">${u.name}</h1>
             <p class="text-purple-600 font-medium mb-2 text-sm">${u.headline||'Member'} ${u.username ? `<br><span class="text-xs text-gray-500">@${u.username}</span>` : ''} ${u.country ? `<br><span class="text-xs text-gray-400"><i class="fa-solid fa-location-dot"></i> ${u.country}</span>` : ''}</p>
@@ -1986,7 +2399,16 @@ function togglePostMenu(postId, event) {
     }
     async function saveProfile() { const selectedLang = document.getElementById('editLang').value; localStorage.setItem('appLang', selectedLang); await APIService.user.update(document.getElementById('editName').value, document.getElementById('editHeadline').value); localStorage.setItem("userName", document.getElementById('editName').value); location.reload(); }
     async function backupData() { await APIService.user.backup(); }
-    async function deleteAccount() { openConfirmModal("Delete Account?", "Warning: This will permanently delete your account and all data. This cannot be undone.", async () => { await APIService.user.delete(); APIService.auth.logout(); }); }
+    async function deleteAccount() {
+        openConfirmModal("Delete Account?", "Warning: This will permanently delete your account and all data. This cannot be undone.", async () => {
+            try {
+                await APIService.user.delete();
+                await APIService.auth.logout();
+            } catch(e) {
+                showToast("Error deleting account");
+            }
+        });
+    }
     function showToast(msg) { const t = document.getElementById('toast'); document.getElementById('toast-msg').innerText = msg; t.classList.remove('opacity-0', 'pointer-events-none'); t.classList.add('opacity-100', '-translate-y-10'); setTimeout(()=>{ t.classList.remove('opacity-100', '-translate-y-10'); t.classList.add('opacity-0', 'pointer-events-none'); }, 3000); }
     window.onload = checkLoginStatus;
     async function openFollowList(userId, type) {
@@ -2085,46 +2507,56 @@ async function checkNotifs() {
         }
     } catch(e){}
 }
-async function renderNotifications(c) {
-    const notifs = await APIService.notifications.getAll();
-    if (window.currentActiveView !== 'notifications') return;
-    c.innerHTML = `
-        <div class="glass-card p-4">
-            <div class="flex justify-between items-center mb-4">
-                <h2 class="font-bold text-lg">${txt('notifications')}</h2>
-                <span class="bg-purple-100 text-purple-600 text-xs px-2 py-1 rounded-full font-bold">${notifs.length} New</span>
-            </div>
-            <div class="space-y-3">
-                ${notifs.length === 0 ? '<div class="text-center text-gray-400 py-10"><i class="fa-regular fa-bell text-3xl mb-2"></i><p class="text-sm">All caught up!</p></div>' : notifs.map(n => {
-                    const actor = n.fromUser || n.sender || n.user || n.userId || {};
-                    const userPhoto = actor.photo || 'https://placehold.co/40';
-                    const userName = actor.name || 'Zobbly User';
-                    const actorId = actor._id || '';
-                    const timeAgo = formatTimeAgo(n.createdAt || new Date());
-                    let iconClass = 'fa-bell text-gray-500'; let bgClass = 'bg-gray-100';
-                    if (n.type === 'like') { iconClass = 'fa-heart text-red-500'; bgClass='bg-red-50'; }
-                    else if (n.type === 'comment') { iconClass = 'fa-comment text-blue-500'; bgClass='bg-blue-50'; }
-                    else if (n.type === 'follow') { iconClass = 'fa-user-plus text-green-500'; bgClass='bg-green-50'; }
-                    else if (n.type === 'message') { iconClass = 'fa-envelope text-purple-500'; bgClass='bg-purple-50'; }
-                    return `
-                    <div id="notif-item-${n._id}" class="p-3 rounded-xl bg-white/60 hover:bg-white/90 cursor-pointer flex gap-3 items-center border border-white shadow-sm transition transform active:scale-95 group relative" onclick="handleNotifClick('${n.type}', '${n.relatedId}', '${actorId}')">
-                        <div class="relative">
-                            <img src="${userPhoto}" class="w-12 h-12 rounded-full object-cover border border-gray-200">
-                            <div class="absolute -bottom-1 -right-1 w-5 h-5 ${bgClass} rounded-full flex items-center justify-center border border-white">
-                                <i class="fa-solid ${iconClass} text-[10px]"></i>
+async function renderNotifications(c, forceRefresh = false) {
+    const drawNotifs = (notifs) => {
+        c.innerHTML = `
+            <div class="glass-card p-4">
+                <div class="flex justify-between items-center mb-4">
+                    <h2 class="font-bold text-lg">${txt('notifications')}</h2>
+                    <span class="bg-purple-100 text-purple-600 text-xs px-2 py-1 rounded-full font-bold">${notifs.length} New</span>
+                </div>
+                <div class="space-y-3">
+                    ${notifs.length === 0 ? '<div class="text-center text-gray-400 py-10"><i class="fa-regular fa-bell text-3xl mb-2"></i><p class="text-sm">All caught up!</p></div>' : notifs.map(n => {
+                        const actor = n.fromUser || n.sender || n.user || n.userId || {};
+                        const userPhoto = actor.photo || 'https://placehold.co/40';
+                        const userName = actor.name || 'Zobbly User';
+                        const actorId = actor._id || '';
+                        const timeAgo = formatTimeAgo(n.createdAt || new Date());
+                        let iconClass = 'fa-bell text-gray-500'; let bgClass = 'bg-gray-100';
+                        if (n.type === 'like') { iconClass = 'fa-heart text-red-500'; bgClass='bg-red-50'; }
+                        else if (n.type === 'comment') { iconClass = 'fa-comment text-blue-500'; bgClass='bg-blue-50'; }
+                        else if (n.type === 'follow') { iconClass = 'fa-user-plus text-green-500'; bgClass='bg-green-50'; }
+                        else if (n.type === 'message') { iconClass = 'fa-envelope text-purple-500'; bgClass='bg-purple-50'; }
+                        return `
+                        <div id="notif-item-${n._id}" class="p-3 rounded-xl bg-white/60 hover:bg-white/90 cursor-pointer flex gap-3 items-center border border-white shadow-sm transition transform active:scale-95 group relative" onclick="handleNotifClick('${n.type}', '${n.relatedId}', '${actorId}')">
+                            <div class="relative">
+                                <img src="${userPhoto}" loading="lazy" decoding="async" class="w-12 h-12 rounded-full object-cover border border-gray-200">
+                                <div class="absolute -bottom-1 -right-1 w-5 h-5 ${bgClass} rounded-full flex items-center justify-center border border-white">
+                                    <i class="fa-solid ${iconClass} text-[10px]"></i>
+                                </div>
                             </div>
-                        </div>
-                        <div class="flex-1">
-                            <p class="text-sm text-gray-800 leading-snug"><span class="font-bold">${userName}</span> ${getNotifText(n.type)}</p>
-                            <p class="text-[10px] text-gray-400 font-medium mt-1">${timeAgo}</p>
-                        </div>
-                        <button onclick="deleteNotification(event, '${n._id}')" class="text-gray-300 hover:text-red-500 transition p-2 z-10"><i class="fa-solid fa-trash"></i></button>
-                        ${!n.isRead ? '<div class="w-2 h-2 bg-purple-500 rounded-full"></div>' : ''}
-                    </div>`;
-                }).join('')}
-            </div>
-        </div>`;
-    applyTranslations();
+                            <div class="flex-1">
+                                <p class="text-sm text-gray-800 leading-snug"><span class="font-bold">${userName}</span> ${getNotifText(n.type)}</p>
+                                <p class="text-[10px] text-gray-400 font-medium mt-1">${timeAgo}</p>
+                            </div>
+                            <button onclick="deleteNotification(event, '${n._id}')" class="text-gray-300 hover:text-red-500 transition p-2 z-10"><i class="fa-solid fa-trash"></i></button>
+                            ${!n.isRead ? '<div class="w-2 h-2 bg-purple-500 rounded-full"></div>' : ''}
+                        </div>`;
+                    }).join('')}
+                </div>
+            </div>`;
+        applyTranslations();
+    };
+    const cachedNotifs = !forceRefresh ? await ZobblyCache.get('notifs') : null;
+    if (Array.isArray(cachedNotifs) && window.currentActiveView === 'notifications') {
+        drawNotifs(cachedNotifs);
+    }
+    try {
+        const notifs = await APIService.notifications.getAll();
+        await ZobblyCache.set('notifs', notifs);
+        if (window.currentActiveView !== 'notifications') return;
+        drawNotifs(notifs);
+    } catch(e) {}
 }
 function getNotifText(type) { 
     if(type === 'like') return 'liked your post.'; 
@@ -2148,14 +2580,13 @@ function handleNotifClick(type, relatedId, actorId) {
 async function deleteNotification(e, id) { 
     e.stopPropagation(); 
     openConfirmModal("Delete Notification?", "Remove this notification?", async () => { 
-        const el = document.getElementById(`notif-item-${id}`); 
-        if(el) { 
-            el.style.transition = "all 0.3s"; 
-            el.style.opacity = "0"; 
-            setTimeout(() => el.remove(), 300); 
-        } 
-        try { await APIService.notifications.delete(id); showToast("Notification deleted"); } 
-        catch(err) { showToast("Error deleting"); } 
+        try {
+            await APIService.notifications.delete(id);
+            await ZobblyCache.removeNotification(id);
+            showToast("Notification deleted");
+        } catch(err) {
+            showToast("Error deleting notification");
+        }
     }); 
 }
 async function renderChat(c) {
@@ -2181,47 +2612,64 @@ async function renderChat(c) {
 }
 window.unreadChatUsers = window.unreadChatUsers || new Set();
 window.readChatTimestamps = window.readChatTimestamps || {};
-async function loadConversations(isPolling = false) { 
+async function loadConversations(isPolling = false) {
     const searchInput = document.getElementById('chat-search-input');
-    if(isPolling && searchInput && searchInput.value.trim().length > 0) return;
-    if(isPolling && (window.currentActiveView !== 'chat' || isChatOpen)) return;
-    let users = await APIService.chat.getConversations(); 
-    const myId = localStorage.getItem("userId");
-    users = users.filter(u => u._id !== myId);
-    try {
-        const notifs = await APIService.notifications.getAll();
-        const unreadMsgs = notifs.filter(n => !n.isRead && n.type === 'message');
-        window.unreadChatUsers.clear();
-        unreadMsgs.forEach(n => {
-            const actor = n.fromUser || n.sender || n.user || n.userId || {};
-            const actorId = actor._id || actor;
-            const notifTime = new Date(n.createdAt || Date.now()).getTime();
-            if (actorId) {
-                if (!window.readChatTimestamps[actorId] || window.readChatTimestamps[actorId] < notifTime) {
-                    window.unreadChatUsers.add(actorId);
-                }
-            }
-        });
-    } catch(e) {}
-    const list = document.getElementById('chat-list');
-    if (!list) return;
-    list.innerHTML = users.map(u => {
-        const isUnread = window.unreadChatUsers && window.unreadChatUsers.has(u._id);
-        const bgClass = isUnread ? 'bg-purple-50 border-l-4 border-purple-600' : 'hover:bg-purple-50 border-b border-gray-100';
-        const dotHtml = isUnread ? `<span class="w-2.5 h-2.5 bg-purple-600 rounded-full"></span>` : '';
-        const nameClass = isUnread ? 'text-sm font-black text-purple-900' : 'text-sm font-bold text-gray-800';
-        const textClass = isUnread ? 'text-xs font-bold text-purple-600 animate-pulse' : 'text-xs text-gray-500';
-        return `<div onclick="startChat('${u._id}','${u.name}','${u.photo}')" class="p-4 cursor-pointer flex gap-4 items-center transition ${bgClass}">
-            <img src="${u.photo||'https://placehold.co/40'}" class="w-12 h-12 rounded-full border shadow-sm">
-            <div class="flex-1 flex justify-between items-center">
-                <div>
-                    <div class="${nameClass}">${u.name}</div>
-                    <div class="${textClass}">${isUnread ? 'New message!' : 'Tap to chat'}</div>
+    if (isPolling && searchInput && searchInput.value.trim().length > 0) return;
+    if (isPolling && (document.hidden || window.currentActiveView !== 'chat' || isChatOpen)) return;
+
+    const renderList = (users) => {
+        const list = document.getElementById('chat-list');
+        if (!list) return;
+        list.innerHTML = users.map(u => {
+            const isUnread = window.unreadChatUsers && window.unreadChatUsers.has(u._id);
+            const bgClass = isUnread ? 'bg-purple-50 border-l-4 border-purple-600' : 'hover:bg-purple-50 border-b border-gray-100';
+            const dotHtml = isUnread ? `<span class="w-2.5 h-2.5 bg-purple-600 rounded-full"></span>` : '';
+            const nameClass = isUnread ? 'text-sm font-black text-purple-900' : 'text-sm font-bold text-gray-800';
+            const textClass = isUnread ? 'text-xs font-bold text-purple-600 animate-pulse' : 'text-xs text-gray-500';
+            return `<div onclick="startChat('${u._id}','${u.name}','${u.photo}')" class="p-4 cursor-pointer flex gap-4 items-center transition ${bgClass}">
+                <img src="${u.photo||'https://placehold.co/40'}" loading="lazy" decoding="async" class="w-12 h-12 rounded-full border shadow-sm">
+                <div class="flex-1 flex justify-between items-center">
+                    <div>
+                        <div class="${nameClass}">${u.name}</div>
+                        <div class="${textClass}">${isUnread ? 'New message!' : 'Tap to chat'}</div>
+                    </div>
+                    ${dotHtml}
                 </div>
-                ${dotHtml}
-            </div>
-        </div>`;
-    }).join(''); 
+            </div>`;
+        }).join('');
+    };
+
+    const myId = localStorage.getItem("userId");
+    if (!isPolling) {
+        const cachedConvs = await ZobblyCache.get('convs');
+        if (Array.isArray(cachedConvs) && window.currentActiveView === 'chat') {
+            renderList(cachedConvs.filter(u => u._id !== myId));
+        }
+    }
+
+    try {
+        let users = await APIService.chat.getConversations();
+        users = (users || []).filter(u => u._id !== myId);
+        await ZobblyCache.set('convs', users);
+        try {
+            const notifs = await APIService.notifications.getAll();
+            await ZobblyCache.set('notifs', notifs);
+            const unreadMsgs = notifs.filter(n => !n.isRead && n.type === 'message');
+            window.unreadChatUsers.clear();
+            unreadMsgs.forEach(n => {
+                const actor = n.fromUser || n.sender || n.user || n.userId || {};
+                const actorId = actor._id || actor;
+                const notifTime = new Date(n.createdAt || Date.now()).getTime();
+                if (actorId) {
+                    if (!window.readChatTimestamps[actorId] || window.readChatTimestamps[actorId] < notifTime) {
+                        window.unreadChatUsers.add(actorId);
+                    }
+                }
+            });
+        } catch(e) {}
+        if (window.currentActiveView !== 'chat') return;
+        renderList(users);
+    } catch(e) {}
 }
 async function executeChatSearch() {
     const q = document.getElementById('chat-search-input').value;
@@ -2259,13 +2707,15 @@ async function startChat(id, name, photo) {
     document.getElementById('fc-user-img').src = photo || 'https://placehold.co/30';
     if(statusInterval) clearInterval(statusInterval);
     const updateStatus = async () => {
+        if (document.hidden || !isChatOpen) return;
         try {
-            const data = await APIService.user.getProfile(id);
-            const lastActive = new Date(data.user.lastActive || Date.now());
+            const data = await APIService.user.getStatus(id);
+            const lastActive = new Date(data.lastActive || Date.now());
             const now = new Date();
             const diffMins = (now - lastActive) / 1000 / 60;
             const statusEl = document.getElementById('fc-user-status');
-            if(diffMins < 5) { 
+            if (!statusEl) return;
+            if (data.isOnline || diffMins < 5) { 
                 statusEl.innerHTML = `<span class="w-2 h-2 bg-green-500 rounded-full inline-block mr-1"></span>Online`; 
                 statusEl.className = "text-[10px] text-green-600 font-bold flex items-center"; 
             } else { 
@@ -2275,7 +2725,7 @@ async function startChat(id, name, photo) {
         } catch(e) {}
     };
     updateStatus(); 
-    statusInterval = setInterval(updateStatus, 2000);
+    statusInterval = setInterval(updateStatus, 15000);
     const themeMenu = document.getElementById('chat-theme-menu');
     themeMenu.innerHTML = chatThemes.map(t => `<div class="theme-item" onclick="setChatTheme('${t.id}')"><div class="theme-preview" style="background: ${t.bg}"></div><span class="text-sm font-medium text-gray-700">${t.name}</span></div>`).join('');
     loadMsgs();
@@ -2312,8 +2762,22 @@ async function sendMsg() {
     input.focus();
     await renderMsgsFromCacheAndPending(true);
     try {
-        await APIService.chat.send(activeChatUser, txt);
-        pendingMsg.status = 'sent';
+        const res = await APIService.chat.send(activeChatUser, txt);
+        let serverMsg = null;
+        try {
+            const json = await res.json();
+            if (json && json.data && json.data._id) serverMsg = json.data;
+        } catch(e) {}
+        if (serverMsg) {
+            if (!window.lastServerMsgs) window.lastServerMsgs = [];
+            if (!window.lastServerMsgs.some(m => m._id === serverMsg._id)) {
+                window.lastServerMsgs.push(serverMsg);
+                await ZobblyCache.set(`msgs_${activeChatUser}`, window.lastServerMsgs);
+            }
+            window.pendingMessages = (window.pendingMessages || []).filter(m => m._id !== tempId);
+        } else {
+            pendingMsg.status = 'sent';
+        }
         await renderMsgsFromCacheAndPending(true);
     } catch(e) {
         pendingMsg.status = 'failed';
@@ -2376,12 +2840,12 @@ async function uploadChatFile(file) {
             if (!window.lastServerMsgs) window.lastServerMsgs = [];
             if (!window.lastServerMsgs.some(m => m._id === serverMsg._id)) {
                 window.lastServerMsgs.push(serverMsg);
+                await ZobblyCache.set(`msgs_${activeChatUser}`, window.lastServerMsgs);
             }
             if (window.pendingMessages) {
                 window.pendingMessages = window.pendingMessages.filter(m => m._id !== tempId);
             }
         } else {
-            // Keep it stuck to prevent disappearing
             if (window.pendingMessages) {
                 const pm = window.pendingMessages.find(m => m._id === tempId);
                 if (pm) pm.status = 'sent';
@@ -2398,12 +2862,29 @@ async function uploadChatFile(file) {
     }
 }
 async function loadMsgs() {
-    if(!activeChatUser) return;
+    if (!activeChatUser) return;
+    const targetUser = activeChatUser;
     const chatMsgs = document.getElementById('fc-messages');
     const isNearBottom = chatMsgs ? (chatMsgs.scrollHeight - chatMsgs.scrollTop - chatMsgs.clientHeight < 100) : true;
-    const msgs = await APIService.chat.getHistory(activeChatUser);
-    window.lastServerMsgs = msgs;
-    await renderMsgsFromCacheAndPending(isNearBottom);
+
+    // 1. Show cached messages INSTANTLY (Instagram-like)
+    const cachedMsgs = await ZobblyCache.get(`msgs_${targetUser}`);
+    if (Array.isArray(cachedMsgs) && cachedMsgs.length > 0 && String(activeChatUser) === String(targetUser)) {
+        window.lastServerMsgs = cachedMsgs;
+        await renderMsgsFromCacheAndPending(isNearBottom);
+    }
+
+    // 2. Sync fresh messages from server (purges any server-deleted messages!)
+    try {
+        const msgs = await APIService.chat.getHistory(targetUser);
+        if (Array.isArray(msgs)) {
+            await ZobblyCache.set(`msgs_${targetUser}`, msgs);
+            if (String(activeChatUser) === String(targetUser)) {
+                window.lastServerMsgs = msgs;
+                await renderMsgsFromCacheAndPending(isNearBottom);
+            }
+        }
+    } catch(e) {}
 }
 async function renderMsgsFromCacheAndPending(isNearBottomArg) {
     const chatMsgs = document.getElementById('fc-messages');
@@ -2476,8 +2957,33 @@ async function renderMsgsFromCacheAndPending(isNearBottomArg) {
         window.chatScrolledOnce = true;
     }
 }
-async function clearChat() { openConfirmModal("Clear Chat?", "Are you sure?", async () => { await APIService.chat.clearChat(activeChatUser); loadMsgs(); }); }
-async function deleteSingleMsg(id) { openConfirmModal("Delete?", "Delete message?", async () => { await APIService.chat.deleteMsg(id); loadMsgs(); }); }
+async function clearChat() {
+    openConfirmModal("Clear Chat?", "Are you sure?", async () => {
+        try {
+            const target = activeChatUser;
+            await APIService.chat.clearChat(target);
+            await ZobblyCache.clearChat(target);
+            await renderMsgsFromCacheAndPending(true);
+            showToast("Chat cleared");
+        } catch(e) {
+            showToast("Failed to clear chat");
+        }
+    });
+}
+async function deleteSingleMsg(id) {
+    openConfirmModal("Delete?", "Delete message?", async () => {
+        try {
+            const target = activeChatUser;
+            await APIService.chat.deleteMsg(id);
+            await ZobblyCache.removeMessage(target, id);
+            window.lastRenderedChatState = '';
+            await renderMsgsFromCacheAndPending();
+            showToast("Message deleted");
+        } catch(e) {
+            showToast("Failed to delete message");
+        }
+    });
+}
 function handleMsgLongPress(e, msgId) {
     e.preventDefault(); 
     showReactionsModal(e, msgId);
@@ -2596,201 +3102,242 @@ async function renderReels(container) {
                 } catch(err) {}
             });
         }
-        const posts = await APIService.feed.getAll();
-        if (window.currentActiveView !== 'reels') return;
-        let videoPosts = posts.filter(p => p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i)) || p.category === 'youtube_reel');
-        if(videoPosts.length === 0) {
-            container.innerHTML = '<div class="h-screen flex items-center justify-center text-white bg-black">No Reels Found.</div>';
-            return;
-        }
-        videoPosts = videoPosts.sort(() => Math.random() - 0.5);
-        if (window.targetReelToOpen) {
-            const targetIndex = videoPosts.findIndex(p => p._id === window.targetReelToOpen);
-            if (targetIndex !== -1) {
-                const targetReel = videoPosts.splice(targetIndex, 1)[0];
-                videoPosts.unshift(targetReel); 
+        const drawReelsList = (rawPosts) => {
+            let videoPosts = (rawPosts || []).filter(p => p && (p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i)) || p.category === 'youtube_reel' || p.category === 'reel'));
+            if (videoPosts.length === 0) {
+                container.innerHTML = '<div class="h-screen flex items-center justify-center text-white bg-black">No Reels Found.</div>';
+                return;
             }
-            window.targetReelToOpen = null; 
-        }
-        const myId = localStorage.getItem("userId");
-        container.innerHTML = `<div class="reels-wrapper" style="height: calc(100vh - 64px); height: calc(100dvh - 64px);">
-            ${videoPosts.map((p, index) => {
-                let videoUrl = p.video || p.image;
-                const isLiked = p.likes?.includes(myId);
-                const isFollowing = typeof myFollowing !== 'undefined' ? myFollowing.includes(p.userId?._id) : false;
-                const isMe = p.userId?._id === myId;
-                const isYouTube = p.category === 'youtube_reel' || (videoUrl && (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')));
-                let ytId = isYouTube ? videoUrl.match(/(?:embed\/|v=|youtu\.be\/|shorts\/)([^?&]+)/)?.[1] : null;
-                let thumbStyle = ytId ? `style="background: url('https://img.youtube.com/vi/${ytId}/hqdefault.jpg') center/cover no-repeat;"` : "";
-                let posterUrl = p.image || ""; 
-                if (isYouTube && ytId) {
-                    posterUrl = `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`;
-                } else if (!isYouTube && videoUrl && videoUrl.includes('res.cloudinary.com/')) {
-                    posterUrl = videoUrl.replace(/\.(mp4|webm|mov)$/i, '.jpg');
+            videoPosts = [...videoPosts].sort(() => Math.random() - 0.5);
+            if (window.targetReelToOpen) {
+                const targetIndex = videoPosts.findIndex(p => p._id === window.targetReelToOpen);
+                if (targetIndex !== -1) {
+                    const targetReel = videoPosts.splice(targetIndex, 1)[0];
+                    videoPosts.unshift(targetReel);
                 }
-                if (isYouTube && ytId) {
-                    videoUrl = `https://www.youtube.com/embed/${ytId}?enablejsapi=1&rel=0&controls=0&modestbranding=1&autoplay=0&playsinline=1&iv_load_policy=3&disablekb=1`;
-                }
-                const displayContent = p.content || '';
-                const isLongText = displayContent.length > 70 || (displayContent.match(/\n/g) || []).length > 1;
-                return `
-                <div class="reel-card" id="reel-${p._id}" style="height: calc(100vh - 64px); height: calc(100dvh - 64px);">
-                    ${isYouTube ? `
-                        <div class="absolute inset-0 z-0 bg-black pointer-events-none flex items-center justify-center">
-                            <div class="w-full h-full relative overflow-hidden bg-black" ${thumbStyle}>
-                                <iframe 
-                                    id="yt-iframe-${p._id}"
-                                    class="youtube-iframe absolute left-0 w-full border-none pointer-events-none opacity-0 transition-opacity duration-500" 
-                                    style="height: calc(100% + 140px); top: -70px; transform: scale(1.35);"
-                                    onload="try{this.contentWindow.postMessage(JSON.stringify({event: 'listening'}), '*');}catch(e){}"
-                                    data-src="https://www.youtube-nocookie.com/embed/${ytId}?autoplay=0&modestbranding=1&rel=0&iv_load_policy=3&fs=0&controls=0&disablekb=1&playsinline=1&enablejsapi=1" 
-                                    src="${index === 0 ? `https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&modestbranding=1&rel=0&iv_load_policy=3&fs=0&controls=0&disablekb=1&playsinline=1&enablejsapi=1` : (index === 1 ? `https://www.youtube-nocookie.com/embed/${ytId}?autoplay=0&modestbranding=1&rel=0&iv_load_policy=3&fs=0&controls=0&disablekb=1&playsinline=1&enablejsapi=1` : '')}" 
-                                    allow="autoplay; encrypted-media"
-                                    loading="eager"
-                                    allowfullscreen>
-                                </iframe>
-                            </div>
-                        </div>
-                        <!-- yt mute stat removed -->
-                        <div class="absolute inset-0 z-10 bg-transparent cursor-pointer" onclick="handleYtAction(event, '${p._id}')"></div>
-                    ` : `
-                        <div class="absolute inset-0 flex items-center justify-center z-0 bg-black">
-                            <div class="w-full h-full relative overflow-hidden bg-black">
-                                <video loop muted playsinline webkit-playsinline preload="auto" poster="${posterUrl}"
-                                    class="reel-video absolute inset-0 w-full h-full object-cover z-20" 
-                                    id="vid-${p._id}"
-                                    ontimeupdate="typeof updateReelProgress === 'function' ? updateReelProgress('${p._id}') : null"
-                                    onclick="typeof handleReelClick === 'function' ? handleReelClick(event, '${p._id}') : null">
-                                    <source data-src="${videoUrl}" src="${index < 5 ? videoUrl : ''}" type="video/mp4">
-                                </video>
-                            </div>
-                        </div>
-                        <!-- native mute stat removed -->
-                        <div class="absolute top-1/2 right-4 transform -translate-y-1/2 z-30 bg-black/20 p-2 rounded-full text-white pointer-events-none" id="mini-mute-${p._id}">
-                            <i class="fa-solid fa-volume-high text-xs"></i>
-                        </div>
-                    `}
-                    <div class="reel-actions-overlay" style="z-index: 20; bottom: 15px !important;">
-                        <div class="flex flex-col items-center mb-4" onclick="toggleReelLike('${p._id}')">
-                            <i class="fa-solid fa-heart text-3xl transition-transform active:scale-150 ${isLiked ? 'text-red-500' : 'text-white'}" id="rlike-icon-${p._id}"></i>
-                            <span class="text-xs font-bold shadow-sm" id="rlike-cnt-${p._id}">${p.likes?.length || 0}</span>
-                        </div>
-                        <div class="flex flex-col items-center mb-4" onclick="openReelComments('${p._id}')">
-                            <i class="fa-solid fa-comment text-3xl text-white"></i>
-                            <span class="text-xs font-bold shadow-sm" id="rcmt-cnt-${p._id}">${p.comments?.length || 0}</span>
-                        </div>
-                        <div class="flex flex-col items-center mb-4" onclick="reportUser('${p.userId?._id}', '${p.userId?.username}')">
-                            <i class="fa-solid fa-flag text-2xl text-white/80"></i>
-                        </div>
-                        <!-- Reel Share Button -->
-                        <div class="flex flex-col items-center mb-4" onclick="openReelShareModal('${p._id}', '${posterUrl}', '${videoUrl}', ${isYouTube})">
-                            <i class="fa-solid fa-paper-plane text-2xl text-white transition-transform active:-translate-y-2 active:scale-110 drop-shadow-[0_0_8px_rgba(255,255,255,0.6)]"></i>
-                        </div>
-                        <div class="flex flex-col items-center" onclick="${isYouTube ? `alert('YouTube reels direct download nahi ho sakti.')` : `downloadReelWithProgress('${videoUrl}', '${p._id}')`}">
-                            <i class="fa-solid fa-download text-2xl ${isYouTube ? 'text-white/50' : 'text-white'}" id="dl-icon-${p._id}"></i>
-                            <span class="text-[9px] font-bold hidden" id="dl-perc-${p._id}">0%</span>
-                        </div>
-                    </div>
-                    <div class="reel-info-overlay" style="z-index: 20; bottom: 15px !important;">
-                        <div class="flex items-center gap-2 mb-2">
-                            <img src="${p.userId?.photo || 'https://placehold.co/40'}" 
-                                class="w-10 h-10 rounded-full border-2 border-white object-cover cursor-pointer" 
-                                onclick="viewUserProfile('${p.userId?._id}')">
-                            <div class="flex flex-col">
-                                <span class="font-bold text-white shadow-sm cursor-pointer" onclick="viewUserProfile('${p.userId?._id}')">@${p.userId?.username || 'user'}</span>
-                                ${!isMe ? `
-                                <button id="rfollow-${p._id}" onclick="handleReelFollow('${p.userId?._id}', '${p._id}')" 
-                                    class="text-[10px] font-black uppercase transition-all px-3 py-1 mt-1 rounded-full shadow-md active:scale-95 ${isFollowing ? 'bg-gray-200 text-gray-700' : 'bg-purple-600 text-white hover:bg-purple-700'}">
-                                    ${isFollowing ? 'Following' : 'Follow'}
-                                </button>` : ''}
-                            </div>
-                        </div>
-                        <p id="reel-text-${p._id}" class="text-sm text-white shadow-sm ${isLongText ? 'line-clamp-custom' : ''}">${displayContent}</p>
-                        ${isLongText ? `<button onclick="toggleSeeMore('reel-text-${p._id}', this)" class="text-white/80 text-[10px] font-bold mt-1 hover:underline">See more...</button>` : ''}
-                    </div>
-                    ${!isYouTube ? `
-                    <div class="absolute bottom-0 left-0 w-full h-1 bg-gray-800/50 z-40 cursor-pointer group" onclick="seekReel(event, '${p._id}')">
-                        <div id="prog-bar-${p._id}" class="h-full bg-white w-0 transition-all duration-100 relative">
-                            <div class="absolute right-0 top-1/2 -translate-y-1/2 w-3 h-3 bg-white rounded-full"></div>
-                        </div>
-                    </div>
-                    ` : ''}
-                </div>`;
-            }).join('')}
-        </div>`;
-        const observer = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                const v = entry.target.querySelector('video');
-                const iframe = entry.target.querySelector('.youtube-iframe');
-                if (entry.isIntersecting) {
-                    document.querySelectorAll('.reel-video').forEach(vid => {
-                        if (vid !== v) vid.pause();
-                    });
-                    document.querySelectorAll('.youtube-iframe').forEach(ifr => {
-                        if (ifr !== iframe && ifr.getAttribute('src')) {
-                            ifr.contentWindow.postMessage(JSON.stringify({event: 'command', func: 'pauseVideo', args: []}), '*');
-                        }
-                    });
-                    if (v) {
-                        let sourceTag = v.querySelector('source');
-                        if (sourceTag && !sourceTag.getAttribute('src')) {
-                            sourceTag.setAttribute('src', sourceTag.getAttribute('data-src'));
-                            v.load();
-                        }
-                        v.muted = false; 
-                        v.play().catch(() => { v.muted = true; v.play(); }); 
-                        if(typeof updateMuteUI === 'function') updateMuteUI(v.id.split('-')[1], v.muted);
-                        v.onended = () => { v.play(); };
+                window.targetReelToOpen = null;
+            }
+            const myId = localStorage.getItem("userId");
+            container.innerHTML = `<div class="reels-wrapper" style="height: calc(100vh - 64px); height: calc(100dvh - 64px);">
+                ${videoPosts.map((p, index) => {
+                    let videoUrl = p.video || p.image;
+                    const isLiked = p.likes?.includes(myId);
+                    const isFollowing = typeof myFollowing !== 'undefined' ? myFollowing.includes(p.userId?._id) : false;
+                    const isMe = p.userId?._id === myId;
+                    const isYouTube = p.category === 'youtube_reel' || (videoUrl && (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be')));
+                    let ytId = isYouTube ? videoUrl.match(/(?:embed\/|v=|youtu\.be\/|shorts\/)([^?&]+)/)?.[1] : null;
+                    let thumbStyle = ytId ? `style="background: url('https://img.youtube.com/vi/${ytId}/hqdefault.jpg') center/cover no-repeat;"` : "";
+                    let posterUrl = p.image || "";
+                    if (isYouTube && ytId) {
+                        posterUrl = `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`;
+                    } else if (!isYouTube && videoUrl && videoUrl.includes('res.cloudinary.com/')) {
+                        posterUrl = videoUrl.replace(/\.(mp4|webm|mov)$/i, '.jpg');
                     }
-                    if (iframe) {
-                        const id = iframe.id.split('-')[2];
-                        if(window.ytPlayState) window.ytPlayState[id] = false; 
-                        if(window.ytMuteState) window.ytMuteState[id] = false;
-                        if (!iframe.getAttribute('src')) {
-                            iframe.setAttribute('src', iframe.getAttribute('data-src').replace('autoplay=0', 'autoplay=1')); 
-                        } else {
-                            iframe.contentWindow.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
-                        }
+                    if (isYouTube && ytId) {
+                        videoUrl = `https://www.youtube.com/embed/${ytId}?enablejsapi=1&rel=0&controls=0&modestbranding=1&autoplay=0&playsinline=1&iv_load_policy=3&disablekb=1`;
                     }
-                    let nextCard = entry.target.nextElementSibling;
-                    for (let i = 0; i < 5 && nextCard; i++) {
-                        let nextIframe = nextCard.querySelector('.youtube-iframe');
-                        if (nextIframe && !nextIframe.getAttribute('src') && i < 1) { 
-                            nextIframe.setAttribute('src', nextIframe.getAttribute('data-src').replace('autoplay=1', 'autoplay=0'));
+                    const displayContent = p.content || '';
+                    const isLongText = displayContent.length > 70 || (displayContent.match(/\n/g) || []).length > 1;
+                    return `
+                    <div class="reel-card" id="reel-${p._id}" data-reel-index="${index}" style="height: calc(100vh - 64px); height: calc(100dvh - 64px);">
+                        ${isYouTube ? `
+                            <div class="absolute inset-0 z-0 bg-black pointer-events-none flex items-center justify-center">
+                                <div class="w-full h-full relative overflow-hidden bg-black" ${thumbStyle}>
+                                    <iframe 
+                                        id="yt-iframe-${p._id}"
+                                        class="youtube-iframe absolute left-0 w-full border-none pointer-events-none opacity-0 transition-opacity duration-500" 
+                                        style="height: calc(100% + 140px); top: -70px; transform: scale(1.35);"
+                                        onload="try{this.contentWindow.postMessage(JSON.stringify({event: 'listening'}), '*');}catch(e){}"
+                                        data-src="https://www.youtube-nocookie.com/embed/${ytId}?autoplay=0&modestbranding=1&rel=0&iv_load_policy=3&fs=0&controls=0&disablekb=1&playsinline=1&enablejsapi=1" 
+                                        src="${index === 0 ? `https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&modestbranding=1&rel=0&iv_load_policy=3&fs=0&controls=0&disablekb=1&playsinline=1&enablejsapi=1` : ''}" 
+                                        allow="autoplay; encrypted-media"
+                                        loading="lazy"
+                                        allowfullscreen>
+                                    </iframe>
+                                </div>
+                            </div>
+                            <div class="absolute inset-0 z-10 bg-transparent cursor-pointer" onclick="handleYtAction(event, '${p._id}')"></div>
+                        ` : `
+                            <div class="absolute inset-0 flex items-center justify-center z-0 bg-black">
+                                <div class="w-full h-full relative overflow-hidden bg-black">
+                                    <video loop muted playsinline webkit-playsinline preload="${index < 2 ? 'metadata' : 'none'}" poster="${posterUrl}"
+                                        class="reel-video absolute inset-0 w-full h-full object-cover z-20" 
+                                        id="vid-${p._id}"
+                                        ontimeupdate="typeof updateReelProgress === 'function' ? updateReelProgress('${p._id}') : null"
+                                        onclick="typeof handleReelClick === 'function' ? handleReelClick(event, '${p._id}') : null">
+                                        <source data-src="${videoUrl}" src="${index < 2 ? videoUrl : ''}" type="video/mp4">
+                                    </video>
+                                </div>
+                            </div>
+                            <div class="absolute top-1/2 right-4 transform -translate-y-1/2 z-30 bg-black/20 p-2 rounded-full text-white pointer-events-none" id="mini-mute-${p._id}">
+                                <i class="fa-solid fa-volume-high text-xs"></i>
+                            </div>
+                        `}
+                        <div class="reel-actions-overlay" style="z-index: 20; bottom: 15px !important;">
+                            <div class="flex flex-col items-center mb-4" onclick="toggleReelLike('${p._id}')">
+                                <i class="fa-solid fa-heart text-3xl transition-transform active:scale-150 ${isLiked ? 'text-red-500' : 'text-white'}" id="rlike-icon-${p._id}"></i>
+                                <span class="text-xs font-bold shadow-sm" id="rlike-cnt-${p._id}">${p.likes?.length || 0}</span>
+                            </div>
+                            <div class="flex flex-col items-center mb-4" onclick="openReelComments('${p._id}')">
+                                <i class="fa-solid fa-comment text-3xl text-white"></i>
+                                <span class="text-xs font-bold shadow-sm" id="rcmt-cnt-${p._id}">${p.comments?.length || 0}</span>
+                            </div>
+                            <div class="flex flex-col items-center mb-4" onclick="reportUser('${p.userId?._id}', '${p.userId?.username}')">
+                                <i class="fa-solid fa-flag text-2xl text-white/80"></i>
+                            </div>
+                            <div class="flex flex-col items-center mb-4" onclick="openReelShareModal('${p._id}', '${posterUrl}', '${videoUrl}', ${isYouTube})">
+                                <i class="fa-solid fa-paper-plane text-2xl text-white transition-transform active:-translate-y-2 active:scale-110"></i>
+                            </div>
+                            <div class="flex flex-col items-center" onclick="${isYouTube ? `alert('YouTube reels direct download nahi ho sakti.')` : `downloadReelWithProgress('${videoUrl}', '${p._id}')`}">
+                                <i class="fa-solid fa-download text-2xl ${isYouTube ? 'text-white/50' : 'text-white'}" id="dl-icon-${p._id}"></i>
+                                <span class="text-[9px] font-bold hidden" id="dl-perc-${p._id}">0%</span>
+                            </div>
+                        </div>
+                        <div class="reel-info-overlay" style="z-index: 20; bottom: 15px !important;">
+                            <div class="flex items-center gap-2 mb-2">
+                                <img src="${p.userId?.photo || 'https://placehold.co/40'}" loading="lazy" decoding="async"
+                                    class="w-10 h-10 rounded-full border-2 border-white object-cover cursor-pointer" 
+                                    onclick="viewUserProfile('${p.userId?._id}')">
+                                <div class="flex flex-col">
+                                    <span class="font-bold text-white shadow-sm cursor-pointer" onclick="viewUserProfile('${p.userId?._id}')">@${p.userId?.username || 'user'}</span>
+                                    ${!isMe ? `
+                                    <button id="rfollow-${p._id}" onclick="handleReelFollow('${p.userId?._id}', '${p._id}')" 
+                                        class="text-[10px] font-black uppercase transition-all px-3 py-1 mt-1 rounded-full shadow-md active:scale-95 ${isFollowing ? 'bg-gray-200 text-gray-700' : 'bg-purple-600 text-white hover:bg-purple-700'}">
+                                        ${isFollowing ? 'Following' : 'Follow'}
+                                    </button>` : ''}
+                                </div>
+                            </div>
+                            <p id="reel-text-${p._id}" class="text-sm text-white shadow-sm ${isLongText ? 'line-clamp-custom' : ''}">${displayContent}</p>
+                            ${isLongText ? `<button onclick="toggleSeeMore('reel-text-${p._id}', this)" class="text-white/80 text-[10px] font-bold mt-1 hover:underline">See more...</button>` : ''}
+                        </div>
+                        ${!isYouTube ? `
+                        <div class="absolute bottom-0 left-0 w-full h-1 bg-gray-800/50 z-40 cursor-pointer group" onclick="seekReel(event, '${p._id}')">
+                            <div id="prog-bar-${p._id}" class="h-full bg-white w-0 transition-all duration-100 relative">
+                                <div class="absolute right-0 top-1/2 -translate-y-1/2 w-3 h-3 bg-white rounded-full"></div>
+                            </div>
+                        </div>
+                        ` : ''}
+                    </div>`;
+                }).join('')}
+            </div>`;
+            if (window._reelsObserver) window._reelsObserver.disconnect();
+            const cards = Array.from(document.querySelectorAll('.reel-card'));
+            const observer = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    const v = entry.target.querySelector('video');
+                    const iframe = entry.target.querySelector('.youtube-iframe');
+                    if (entry.isIntersecting) {
+                        const activeIdx = parseInt(entry.target.getAttribute('data-reel-index') || '0', 10);
+                        document.querySelectorAll('.reel-video').forEach(vid => { if (vid !== v) vid.pause(); });
+                        document.querySelectorAll('.youtube-iframe').forEach(ifr => {
+                            if (ifr !== iframe && ifr.getAttribute('src')) {
+                                ifr.contentWindow.postMessage(JSON.stringify({event: 'command', func: 'pauseVideo', args: []}), '*');
+                            }
+                        });
+                        // Free memory of distant reels (>2 away) to stop WebView lag & crashes
+                        cards.forEach((card, cIdx) => {
+                            if (Math.abs(cIdx - activeIdx) > 2) {
+                                const farIfr = card.querySelector('.youtube-iframe');
+                                if (farIfr && farIfr.getAttribute('src')) {
+                                    farIfr.setAttribute('src', '');
+                                    farIfr.classList.remove('opacity-100');
+                                    farIfr.classList.add('opacity-0');
+                                }
+                                const farVid = card.querySelector('.reel-video');
+                                if (farVid) {
+                                    const farSrc = farVid.querySelector('source');
+                                    if (farSrc && farSrc.getAttribute('src')) {
+                                        farVid.pause();
+                                        farSrc.setAttribute('src', '');
+                                        farVid.load();
+                                    }
+                                }
+                            }
+                        });
+                        if (v) {
+                            let sourceTag = v.querySelector('source');
+                            if (sourceTag && !sourceTag.getAttribute('src')) {
+                                sourceTag.setAttribute('src', sourceTag.getAttribute('data-src'));
+                                v.load();
+                            }
+                            v.muted = false;
+                            v.play().catch(() => { v.muted = true; v.play(); });
+                            if (typeof updateMuteUI === 'function') updateMuteUI(v.id.split('-')[1], v.muted);
+                            v.onended = () => { v.play(); };
                         }
-                        let nextVid = nextCard.querySelector('.reel-video');
-                        if (nextVid) {
-                            let nextSource = nextVid.querySelector('source');
-                            if (nextSource && !nextSource.getAttribute('src')) {
-                                nextSource.setAttribute('src', nextSource.getAttribute('data-src'));
-                                nextVid.load(); 
+                        if (iframe) {
+                            const id = iframe.id.split('-')[2];
+                            if (window.ytPlayState) window.ytPlayState[id] = false;
+                            if (window.ytMuteState) window.ytMuteState[id] = false;
+                            if (!iframe.getAttribute('src')) {
+                                iframe.setAttribute('src', iframe.getAttribute('data-src').replace('autoplay=0', 'autoplay=1'));
+                            } else {
+                                iframe.contentWindow.postMessage(JSON.stringify({event: 'command', func: 'playVideo', args: []}), '*');
                             }
                         }
-                        nextCard = nextCard.nextElementSibling;
-                    }
-                } else {
-                    if (v) {
-                        v.pause();
-                    }
-                    if (iframe) {
-                        if (iframe.getAttribute('src')) {
+                        // Preload ONLY 1 reel ahead (keeps network & RAM fast)
+                        const nextCard = entry.target.nextElementSibling;
+                        if (nextCard) {
+                            const nextIframe = nextCard.querySelector('.youtube-iframe');
+                            if (nextIframe && !nextIframe.getAttribute('src')) {
+                                nextIframe.setAttribute('src', nextIframe.getAttribute('data-src').replace('autoplay=1', 'autoplay=0'));
+                            }
+                            const nextVid = nextCard.querySelector('.reel-video');
+                            if (nextVid) {
+                                const nextSource = nextVid.querySelector('source');
+                                if (nextSource && !nextSource.getAttribute('src')) {
+                                    nextSource.setAttribute('src', nextSource.getAttribute('data-src'));
+                                    nextVid.load();
+                                }
+                            }
+                        }
+                    } else {
+                        if (v) v.pause();
+                        if (iframe && iframe.getAttribute('src')) {
                             iframe.contentWindow.postMessage(JSON.stringify({event: 'command', func: 'pauseVideo', args: []}), '*');
                         }
+                        const textId = entry.target.id.replace('reel-', 'reel-text-');
+                        const textEl = document.getElementById(textId);
+                        if (textEl && !textEl.classList.contains('line-clamp-custom')) {
+                            textEl.classList.add('line-clamp-custom');
+                            const btn = textEl.nextElementSibling;
+                            if (btn && btn.tagName === 'BUTTON') btn.innerText = 'See more...';
+                        }
                     }
-                    const textId = entry.target.id.replace('reel-', 'reel-text-');
-                    const textEl = document.getElementById(textId);
-                    if (textEl && !textEl.classList.contains('line-clamp-custom')) {
-                        textEl.classList.add('line-clamp-custom');
-                        const btn = textEl.nextElementSibling;
-                        if (btn && btn.tagName === 'BUTTON') btn.innerText = 'See more...';
-                    }
-                }
+                });
+            }, { threshold: 0.7 });
+            window._reelsObserver = observer;
+            cards.forEach(card => observer.observe(card));
+        };
+
+        // 1. Show cached reels INSTANTLY (no black loading screen!)
+        const cachedReels = await ZobblyCache.get('reels');
+        let hadReelsCache = false;
+        if (Array.isArray(cachedReels) && cachedReels.length > 0 && window.currentActiveView === 'reels') {
+            hadReelsCache = true;
+            drawReelsList(cachedReels);
+        }
+
+        // 2. Sync fresh reels from server in background (server is truth — purges deleted reels!)
+        const freshPosts = await APIService.feed.getAll({ type: 'reels' });
+        await ZobblyCache.set('reels', freshPosts);
+        if (window.currentActiveView !== 'reels') return;
+
+        if (!hadReelsCache) {
+            drawReelsList(freshPosts);
+        } else {
+            // Remove any reels deleted on the server from DOM immediately
+            const freshIdSet = new Set(freshPosts.map(p => String(p._id)));
+            document.querySelectorAll('.reel-card').forEach(el => {
+                const rid = el.id.replace('reel-', '');
+                if (rid && !freshIdSet.has(rid)) el.remove();
             });
-        }, { threshold: 0.7 }); 
-        document.querySelectorAll('.reel-card').forEach(card => observer.observe(card));
-    } catch(e) { 
+        }
+    } catch(e) {
         console.error(e);
-        container.innerHTML = "<div class='text-white text-center p-20'>Error loading reels. Please check your internet.</div>"; 
+        if (!document.querySelector('.reel-card')) {
+            container.innerHTML = "<div class='text-white text-center p-20'>Error loading reels. Please check your internet.</div>";
+        }
     }
 }
 function openReelComments(postId) {
@@ -2805,8 +3352,12 @@ function closeReelComments() {
 async function loadReelComments(postId) {
     const list = document.getElementById('reel-cmts-list');
     try {
-        const posts = await APIService.feed.getAll();
-        const p = posts.find(item => item._id === postId);
+        const p = await APIService.feed.getSingle(postId);
+        if (!p) {
+            await ZobblyCache.removePost(postId);
+            list.innerHTML = `<p class="text-center text-gray-400 py-10">Reel deleted.</p>`;
+            return;
+        }
         if(!p.comments || p.comments.length === 0) {
             list.innerHTML = `<p class="text-center text-gray-400 py-10">No comments yet.</p>`;
             return;
@@ -3080,50 +3631,54 @@ let classSearchResults = [];
 
 async function renderClasses() {
     const c = document.getElementById('main-content');
-    c.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i><p class="mt-2 text-sm text-gray-500">Loading Classes...</p></div>';
+    const cachedClasses = await ZobblyCache.get('classes');
+    let hadCache = false;
+    if (cachedClasses && (Array.isArray(cachedClasses.saved) || Array.isArray(cachedClasses.playlists))) {
+        hadCache = true;
+        mySavedClasses = cachedClasses.saved || [];
+        window.myPlaylists = cachedClasses.playlists || [];
+        drawClassesUI();
+    } else {
+        c.innerHTML = '<div class="text-center mt-20"><i class="fa-solid fa-spinner fa-spin text-4xl text-purple-600"></i><p class="mt-2 text-sm text-gray-500">Loading Classes...</p></div>';
+    }
     
     try {
-        const res = await APIService.classes.getSaved();
+        const [res, plRes] = await Promise.all([
+            APIService.classes.getSaved(),
+            APIService.classes.getPlaylists()
+        ]);
         if(res && res.success) {
-            mySavedClasses = res.data || [];
+            mySavedClasses = (res.data || []).filter(Boolean);
             if(!window.allPosts) window.allPosts = [];
             mySavedClasses.forEach(sp => {
-                if(!window.allPosts.find(p => p._id === sp._id)) {
+                if(sp && !window.allPosts.find(p => p._id === sp._id)) {
                     window.allPosts.push(sp);
                 }
             });
-        } else {
+        } else if (!hadCache) {
             mySavedClasses = [];
         }
-    } catch(e) {
-        console.error("Failed to load saved classes", e);
-        mySavedClasses = [];
-    }
 
-    try {
-        const plRes = await APIService.classes.getPlaylists();
         if(plRes && plRes.success) {
             let playlists = (plRes.data || []).map(pl => ({
                 ...pl,
-                posts: (pl.posts || []).map(p => p._id || p)
+                posts: (pl.posts || []).filter(Boolean).map(p => p._id || p)
             }));
-            
-            // Delete empty playlists from server
             const emptyPls = playlists.filter(pl => pl._id !== 'pl_default' && pl.posts.length === 0);
             for (let epl of emptyPls) {
                 await APIService.classes.deletePlaylist(epl._id);
             }
-            // Filter out empty playlists locally
             window.myPlaylists = playlists.filter(pl => pl._id === 'pl_default' || pl.posts.length > 0);
-        } else {
+        } else if (!hadCache) {
             window.myPlaylists = [];
         }
-    } catch(e) {
-        console.error("Failed to load playlists", e);
-        window.myPlaylists = [];
-    }
 
-    drawClassesUI();
+        await ZobblyCache.set('classes', { saved: mySavedClasses, playlists: window.myPlaylists });
+        drawClassesUI();
+    } catch(e) {
+        console.error("Failed to load classes", e);
+        if (!hadCache) drawClassesUI();
+    }
 }
 
 window.currentPlaylistFilter = window.currentPlaylistFilter || null;
@@ -3381,6 +3936,7 @@ window.createNewPlaylist = async function(postIdsStr) {
                 }));
             }
             openPlaylistModal(postIdsStr);
+            await ZobblyCache.set('classes', { saved: mySavedClasses, playlists: window.myPlaylists });
             drawClassesUI();
             
             if (ids.length > 1) {
@@ -3438,6 +3994,7 @@ window.toggleInPlaylist = async function(plId, postIdsStr, fromModal = true) {
             }
 
             if(fromModal) openPlaylistModal(postIdsStr);
+            await ZobblyCache.set('classes', { saved: mySavedClasses, playlists: window.myPlaylists });
             drawClassesUI();
             
             if(adding && idsToToggle.length > 1) {
@@ -3868,8 +4425,10 @@ async function removeClass(postId) {
     try {
         const res = await APIService.classes.remove(postId);
         if(res && res.success) {
+            mySavedClasses = (mySavedClasses || []).filter(p => p && String(p._id) !== String(postId));
+            await ZobblyCache.set('classes', { saved: mySavedClasses, playlists: window.myPlaylists || [] });
             showToast("Class removed from All Saved!");
-            await renderClasses();
+            drawClassesUI();
         } else {
             showToast("Failed to remove (Check Backend)");
         }
@@ -3950,19 +4509,25 @@ async function getLocalVaultData(email) {
 }
 
 let lastScrollY = 0;
+let scrollRafPending = false;
 document.getElementById('app-screen').addEventListener('scroll', (e) => {
-    if (!document.body.classList.contains('feed-mode')) return;
-    const currentScrollY = e.target.scrollTop;
-    const mainHeader = document.getElementById('main-app-header');
-    const feedTopBar = document.getElementById('feed-top-bar');
-    if (currentScrollY > 60 && currentScrollY > lastScrollY) {
-        if (mainHeader) mainHeader.style.transform = 'translateY(-100%)';
-        if (feedTopBar) feedTopBar.style.transform = 'translateY(-150%)';
-    } else {
-        if (mainHeader) mainHeader.style.transform = 'translateY(0)';
-        if (feedTopBar) feedTopBar.style.transform = 'translateY(0)';
-    }
-    lastScrollY = currentScrollY;
+    if (!document.body.classList.contains('feed-mode') || scrollRafPending) return;
+    const target = e.target;
+    scrollRafPending = true;
+    requestAnimationFrame(() => {
+        const currentScrollY = target.scrollTop;
+        const mainHeader = document.getElementById('main-app-header');
+        const feedTopBar = document.getElementById('feed-top-bar');
+        if (currentScrollY > 60 && currentScrollY > lastScrollY) {
+            if (mainHeader) mainHeader.style.transform = 'translateY(-100%)';
+            if (feedTopBar) feedTopBar.style.transform = 'translateY(-150%)';
+        } else {
+            if (mainHeader) mainHeader.style.transform = 'translateY(0)';
+            if (feedTopBar) feedTopBar.style.transform = 'translateY(0)';
+        }
+        lastScrollY = currentScrollY;
+        scrollRafPending = false;
+    });
 }, { passive: true });
 
 // Inject WebView Back Button if not present
@@ -4033,7 +4598,11 @@ window.addEventListener('popstate', function (event) {
         window.history.back();
     }
 });
-setInterval(() => loadConversations(true), 5000);
+setInterval(() => {
+    if (!document.hidden && localStorage.getItem("token") && window.currentActiveView === 'chat' && !isChatOpen) {
+        loadConversations(true);
+    }
+}, 15000);
 let currentShareReel = null;
 let shareUsersList = [];
 let selectedShareUsers = new Set();

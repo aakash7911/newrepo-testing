@@ -17,6 +17,47 @@ window.ZobblyCache = (function() {
     const uid = () => localStorage.getItem("userId") || "anon";
     const key = (name) => `zc_${uid()}_${name}`;
 
+    function getSync(name, fallback = null) {
+        const k = key(name);
+        if (mem.has(k)) return mem.get(k);
+        try {
+            const raw = localStorage.getItem(k);
+            if (!raw) return fallback;
+            const parsed = JSON.parse(raw);
+            mem.set(k, parsed);
+            return parsed;
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    function setSync(name, value, maxItems = 25) {
+        const k = key(name);
+        try {
+            const compact = Array.isArray(value) ? value.slice(0, maxItems) : value;
+            mem.set(k, compact);
+            localStorage.setItem(k, JSON.stringify(compact));
+        } catch (e) {
+            // Quota exceeded: fall back to keeping only top 10
+            try {
+                if (Array.isArray(value)) {
+                    const tiny = value.slice(0, 10);
+                    localStorage.setItem(k, JSON.stringify(tiny));
+                }
+            } catch (e2) {}
+        }
+    }
+
+    function evictMediaUrls(urls) {
+        const list = (urls || []).filter(Boolean);
+        if (list.length === 0) return;
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+            try {
+                navigator.serviceWorker.controller.postMessage({ type: 'DELETE_MEDIA_URLS', urls: list });
+            } catch (e) {}
+        }
+    }
+
     async function get(name, fallback = null) {
         const k = key(name);
         if (mem.has(k)) return mem.get(k);
@@ -74,13 +115,30 @@ window.ZobblyCache = (function() {
         try { await localforage.setItem(k, v); } catch (e) {}
     }
 
-    // Hard-purge a deleted post from EVERY local cache + memory + DOM
-    async function removePost(postId) {
+    // Hard-purge a deleted post from EVERY local cache + memory + SW disk cache + DOM
+    async function removePost(postId, mediaUrls = []) {
         if (!postId) return;
         const pid = String(postId);
+        // Collect any cached media URLs for this post so SW disk cache is purged too
+        const urlsToEvict = Array.isArray(mediaUrls) ? [...mediaUrls] : [];
         if (Array.isArray(window.allPosts)) {
+            const existing = window.allPosts.find(p => p && String(p._id) === pid);
+            if (existing) {
+                if (existing.image) urlsToEvict.push(existing.image);
+                if (existing.video) urlsToEvict.push(existing.video);
+                if (Array.isArray(existing.images)) urlsToEvict.push(...existing.images);
+            }
             window.allPosts = window.allPosts.filter(p => p && String(p._id) !== pid);
         }
+        evictMediaUrls(urlsToEvict);
+        // Also purge from synchronous boot snapshots in localStorage
+        ['feed_boot', 'reels_boot'].forEach(sn => {
+            const snap = getSync(sn);
+            if (Array.isArray(snap)) {
+                const next = snap.filter(p => p && String(p._id) !== pid);
+                if (next.length !== snap.length) setSync(sn, next, 25);
+            }
+        });
         if (Array.isArray(window.mySavedClasses)) {
             window.mySavedClasses = window.mySavedClasses.filter(p => p && String(p._id) !== pid);
         }
@@ -208,6 +266,9 @@ window.ZobblyCache = (function() {
                 await Promise.all(names.map(n => caches.delete(n)));
             } catch (e) {}
         }
+        if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+            try { navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_ALL_CACHES' }); } catch (e) {}
+        }
         window.allPosts = [];
         window.lastServerMsgs = [];
         window.pendingMessages = [];
@@ -215,7 +276,7 @@ window.ZobblyCache = (function() {
         try { sessionStorage.removeItem('deletedPosts'); } catch (e) {}
     }
 
-    return { get, set, remove, removePost, removeComment, removeNotification, removeMessage, clearChat, purgeAll };
+    return { get, set, remove, getSync, setSync, evictMediaUrls, removePost, removeComment, removeNotification, removeMessage, clearChat, purgeAll };
 })();
 
     window.keywordInteractions = window.keywordInteractions || {};
@@ -265,8 +326,8 @@ window.ZobblyCache = (function() {
             });
 
             // Real-time synchronized deletes across devices & local caches
-            globalSocket.on("postDeleted", async ({ postId }) => {
-                if (postId) await ZobblyCache.removePost(postId);
+            globalSocket.on("postDeleted", async ({ postId, mediaUrls }) => {
+                if (postId) await ZobblyCache.removePost(postId, mediaUrls || []);
             });
             globalSocket.on("commentDeleted", async ({ postId, commentId }) => {
                 if (postId && commentId) await ZobblyCache.removeComment(postId, commentId);
@@ -578,7 +639,6 @@ window.filterProfileActivity = function() {
     }
 };
 window.onload = function() {
-    checkLoginStatus();
     switchTheme(localStorage.getItem('theme') || 'default');
 };
     function shuffleArray(array) {
@@ -828,6 +888,12 @@ window.onload = function() {
                 if (!res.ok) throw new Error("Post fetch failed");
                 return await res.json();
             },
+            sync: async(since) => {
+                const qs = since ? `?since=${encodeURIComponent(since)}` : '';
+                const res = await fetch(`${API_BASE}/api/posts/sync${qs}`, { headers: getHeaders() });
+                if (!res.ok) throw new Error("Sync failed");
+                return await res.json();
+            },
             getAll: async(params = {}) => {
                 const qs = new URLSearchParams();
                 if (window.preferredKeyword) qs.set('preferredKeyword', window.preferredKeyword);
@@ -978,14 +1044,20 @@ appScreen.addEventListener('touchstart', (e) => {
             document.getElementById('app-screen').classList.remove('hidden-screen');
             initSocketConnection();
             applyTranslations();
-            // Load cached stats immediately so feed opens INSTANTLY with zero blank screen
-            try {
-                const cachedStats = await ZobblyCache.get('my_stats');
-                if (cachedStats) {
-                    myFollowing = cachedStats.following || [];
-                    myBlockedUsers = cachedStats.blockedUsers || [];
-                }
-            } catch(e) {}
+            // Load cached stats synchronously (0ms) so feed opens INSTANTLY with zero blank screen
+            const syncStats = ZobblyCache.getSync('my_stats_boot');
+            if (syncStats) {
+                myFollowing = syncStats.following || [];
+                myBlockedUsers = syncStats.blockedUsers || [];
+            } else {
+                try {
+                    const cachedStats = await ZobblyCache.get('my_stats');
+                    if (cachedStats) {
+                        myFollowing = cachedStats.following || [];
+                        myBlockedUsers = cachedStats.blockedUsers || [];
+                    }
+                } catch(e) {}
+            }
             try { sessionStorage.removeItem('deletedPosts'); } catch(e) {}
             renderView('feed');
             // Sync fresh stats in background (non-blocking)
@@ -1008,7 +1080,9 @@ appScreen.addEventListener('touchstart', (e) => {
             if (!data || !data.user) return;
             myFollowing = data.user.following || [];
             if(data.user.blockedUsers) { myBlockedUsers = data.user.blockedUsers.map(u => (typeof u === 'object' && u._id) ? u._id : u); } else { myBlockedUsers = []; }
-            ZobblyCache.set('my_stats', { following: myFollowing, blockedUsers: myBlockedUsers });
+            const statsObj = { following: myFollowing, blockedUsers: myBlockedUsers };
+            ZobblyCache.setSync('my_stats_boot', statsObj);
+            ZobblyCache.set('my_stats', statsObj);
             ZobblyCache.set(`profile_${myId}`, data);
         } catch(e) { console.log("Stats update error"); }
     }
@@ -1649,22 +1723,38 @@ async function renderFeed(c, forceRefresh = false) {
                         <button onclick="searchUsersFromFeed()" class="w-10 h-10 bg-gray-100 text-purple-600 rounded-full flex-shrink-0 flex items-center justify-center shadow-sm hover:bg-purple-100 transition"><i class="fa-solid fa-magnifying-glass"></i></button>
                     </div>
                     <div style="height: 60px;"></div>
-                    <div id="feed-sync-banner" class="hidden text-center text-[11px] font-bold text-purple-700 bg-purple-50 border border-purple-100 py-1.5 px-3 rounded-full mx-auto w-max mb-3 cursor-pointer shadow-sm">New posts available • Tap to refresh</div>`;
+                    <div id="feed-sync-banner" class="hidden text-center text-[11px] font-bold text-purple-700 bg-purple-50 border border-purple-100 py-1.5 px-3 rounded-full mx-auto w-max mb-3 cursor-pointer shadow-sm">New posts available • Tap to view</div>`;
 
-    // 1. Show cached feed INSTANTLY (Instagram-like zero-wait startup)
-    const cachedPosts = await ZobblyCache.get('feed');
-    if (window.currentActiveView !== 'feed') return;
+    const myId = localStorage.getItem("userId");
+
+    // 1. 0ms INSTANT Frame-1 paint from synchronous localStorage snapshot (just like Instagram Room/SQLite!)
+    let currentPosts = null;
     let hadCache = false;
-    let cachedSignature = '';
+    if (!forceRefresh) {
+        const bootSnap = ZobblyCache.getSync('feed_boot');
+        if (Array.isArray(bootSnap) && bootSnap.length > 0) {
+            hadCache = true;
+            currentPosts = bootSnap;
+            window.allPosts = bootSnap;
+            c.innerHTML = topBar;
+            mountFeedList(c, prepareMixedFeedPosts(bootSnap));
+        }
 
-    if (Array.isArray(cachedPosts) && cachedPosts.length > 0 && !forceRefresh) {
-        hadCache = true;
-        window.allPosts = cachedPosts;
-        const mixedCached = prepareMixedFeedPosts(cachedPosts);
-        cachedSignature = mixedCached.map(p => `${p._id}:${(p.likes||[]).length}:${(p.comments||[]).length}`).join('|');
-        c.innerHTML = topBar;
-        mountFeedList(c, mixedCached);
-    } else if (!document.getElementById('feed-posts-list')) {
+        // Load FULL IndexedDB cache silently in case it has more posts than the 25-post boot snapshot
+        const fullCached = await ZobblyCache.get('feed');
+        if (window.currentActiveView !== 'feed') return;
+        if (Array.isArray(fullCached) && fullCached.length > 0) {
+            currentPosts = fullCached;
+            window.allPosts = fullCached;
+            if (!hadCache) {
+                hadCache = true;
+                c.innerHTML = topBar;
+                mountFeedList(c, prepareMixedFeedPosts(fullCached));
+            }
+        }
+    }
+
+    if (!hadCache && !document.getElementById('feed-posts-list')) {
         c.innerHTML = topBar + `
             <div id="feed-loader" class="flex flex-col justify-center items-center py-16 w-full">
                 <lottie-player 
@@ -1680,48 +1770,114 @@ async function renderFeed(c, forceRefresh = false) {
         `;
     }
 
-    // 2. Sync fresh data from server in background (server is single source of truth)
+    const persistAllFeedCaches = async (postsArr) => {
+        const feedOnly = postsArr.filter(p => p && p.category !== 'reel' && p.category !== 'youtube_reel');
+        const reelsOnly = postsArr.filter(p => p && (p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i)) || p.category === 'youtube_reel' || p.category === 'reel'));
+        ZobblyCache.setSync('feed_boot', feedOnly.slice(0, 25), 25);
+        ZobblyCache.setSync('reels_boot', reelsOnly.slice(0, 20), 20);
+        window.allPosts = postsArr;
+        await Promise.all([
+            ZobblyCache.set('feed', postsArr),
+            ZobblyCache.set('feed_all', postsArr),
+            ZobblyCache.set('reels', reelsOnly)
+        ]);
+    };
+
+    // 2. If we have cache and this isn't a forced pull-to-refresh:
+    //    run INSTAGRAM DELTA SYNC (NO full re-download, NO innerHTML wipe, NO image flicker!)
+    if (hadCache && !forceRefresh && Array.isArray(currentPosts) && currentPosts.length > 0) {
+        try {
+            let newestIso = '';
+            for (const p of currentPosts) {
+                if (p && p.createdAt && p.createdAt > newestIso) newestIso = p.createdAt;
+            }
+            const syncRes = await APIService.feed.sync(newestIso);
+            if (!syncRes || !Array.isArray(syncRes.activeIds)) throw new Error("Fallback full fetch");
+
+            const activeSet = new Set(syncRes.activeIds.map(String));
+            const deletedIds = currentPosts
+                .map(p => p && String(p._id))
+                .filter(id => id && !activeSet.has(id));
+
+            // Hard-purge any server-deleted posts from localStorage, IndexedDB, SW image cache, and DOM
+            if (deletedIds.length > 0) {
+                await Promise.all(deletedIds.map(id => ZobblyCache.removePost(id)));
+                currentPosts = currentPosts.filter(p => p && activeSet.has(String(p._id)));
+            }
+
+            // Update like/comment counts IN-PLACE (zero DOM wipe, zero image reload!)
+            const counts = syncRes.counts || {};
+            currentPosts = currentPosts.map(p => {
+                if (!p) return p;
+                const entry = counts[String(p._id)];
+                if (!entry) return p;
+                const [likesLen, cmtsLen, isLiked] = entry;
+                const cntEl = document.getElementById(`like-cnt-${p._id}`);
+                if (cntEl && cntEl.innerText !== String(likesLen)) cntEl.innerText = String(likesLen);
+                const iconEl = document.getElementById(`like-icon-${p._id}`);
+                if (iconEl) {
+                    if (isLiked) { iconEl.classList.remove('text-gray-500'); iconEl.classList.add('text-red-500', 'font-bold'); }
+                    else { iconEl.classList.remove('text-red-500', 'font-bold'); iconEl.classList.add('text-gray-500'); }
+                }
+                const cmtEl = document.getElementById(`cmt-cnt-${p._id}`);
+                if (cmtEl && cmtEl.innerText !== String(cmtsLen)) cmtEl.innerText = String(cmtsLen);
+                return p;
+            });
+
+            // Merge brand-new posts WITHOUT touching existing cards!
+            const newPosts = Array.isArray(syncRes.newPosts) ? syncRes.newPosts : [];
+            const existingIds = new Set(currentPosts.map(p => String(p._id)));
+            const trulyNew = newPosts.filter(p => p && !existingIds.has(String(p._id)));
+
+            if (trulyNew.length > 0) {
+                const merged = [...trulyNew, ...currentPosts];
+                await persistAllFeedCaches(merged);
+
+                if (window.currentActiveView === 'feed') {
+                    const newFeedOnly = prepareMixedFeedPosts(trulyNew);
+                    const listWrap = document.getElementById('feed-posts-list');
+                    const appScreenEl = document.getElementById('app-screen');
+                    if (newFeedOnly.length > 0 && listWrap) {
+                        if (!appScreenEl || appScreenEl.scrollTop < 120) {
+                            listWrap.insertAdjacentHTML('afterbegin', newFeedOnly.map(p => buildFeedPostCard(p, myId)).join(''));
+                            observeFeedVideos();
+                            applyTranslations();
+                        } else {
+                            const banner = document.getElementById('feed-sync-banner');
+                            if (banner) {
+                                banner.innerText = `↑ ${newFeedOnly.length} new post${newFeedOnly.length > 1 ? 's' : ''} • Tap to view`;
+                                banner.classList.remove('hidden');
+                                banner.onclick = () => {
+                                    banner.classList.add('hidden');
+                                    listWrap.insertAdjacentHTML('afterbegin', newFeedOnly.map(p => buildFeedPostCard(p, myId)).join(''));
+                                    observeFeedVideos();
+                                    applyTranslations();
+                                    if (appScreenEl) appScreenEl.scrollTop = 0;
+                                };
+                            }
+                        }
+                    }
+                }
+            } else if (deletedIds.length > 0) {
+                await persistAllFeedCaches(currentPosts);
+            }
+            return;
+        } catch(syncErr) {
+            // If backend doesn't have /sync yet or network drops, keep cached feed intact!
+            return;
+        }
+    }
+
+    // 3. First-time launch (empty cache) OR explicit pull-to-refresh: fetch full feed
     try {
         const freshPosts = await APIService.feed.getAll();
-        // Save fresh server truth to IndexedDB immediately (purges any server-deleted items!)
-        await ZobblyCache.set('feed', freshPosts);
-        await ZobblyCache.set('feed_all', freshPosts);
-        const freshReels = freshPosts.filter(p => p && (p.video || (p.image && p.image.match(/\.(mp4|mov|webm)$/i)) || p.category === 'youtube_reel' || p.category === 'reel'));
-        await ZobblyCache.set('reels', freshReels);
-        window.allPosts = freshPosts;
+        await persistAllFeedCaches(freshPosts);
 
         if (window.currentActiveView !== 'feed') return;
         const loader = document.getElementById('feed-loader');
         if (loader) loader.remove();
 
-        const mixedFresh = prepareMixedFeedPosts(freshPosts);
-        const freshSignature = mixedFresh.map(p => `${p._id}:${(p.likes||[]).length}:${(p.comments||[]).length}`).join('|');
-
-        if (!hadCache || forceRefresh) {
-            mountFeedList(c, mixedFresh);
-        } else if (freshSignature !== cachedSignature) {
-            // Remove any posts that were deleted on the server immediately from DOM
-            const freshIdSet = new Set(freshPosts.map(p => String(p._id)));
-            document.querySelectorAll('#feed-posts-list .post-container').forEach(el => {
-                const pid = el.getAttribute('data-post-id');
-                if (pid && !freshIdSet.has(pid)) el.remove();
-            });
-            // If user is near top, update seamlessly; otherwise show subtle pill
-            const appScreenEl = document.getElementById('app-screen');
-            if (!appScreenEl || appScreenEl.scrollTop < 120) {
-                mountFeedList(c, mixedFresh);
-            } else {
-                const banner = document.getElementById('feed-sync-banner');
-                if (banner) {
-                    banner.classList.remove('hidden');
-                    banner.onclick = () => {
-                        banner.classList.add('hidden');
-                        if (appScreenEl) appScreenEl.scrollTop = 0;
-                        mountFeedList(c, mixedFresh);
-                    };
-                }
-            }
-        }
+        mountFeedList(c, prepareMixedFeedPosts(freshPosts));
     } catch(e) {
         const errLoader = document.getElementById('feed-loader');
         if (errLoader) errLoader.remove();
@@ -2410,7 +2566,11 @@ function drawUserProfile(container, id, data) {
         });
     }
     function showToast(msg) { const t = document.getElementById('toast'); document.getElementById('toast-msg').innerText = msg; t.classList.remove('opacity-0', 'pointer-events-none'); t.classList.add('opacity-100', '-translate-y-10'); setTimeout(()=>{ t.classList.remove('opacity-100', '-translate-y-10'); t.classList.add('opacity-0', 'pointer-events-none'); }, 3000); }
-    window.onload = checkLoginStatus;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', checkLoginStatus, { once: true });
+    } else {
+        checkLoginStatus();
+    }
     async function openFollowList(userId, type) {
         const modal = document.getElementById('genericModal');
         const content = document.getElementById('modalContent');
@@ -3310,16 +3470,22 @@ async function renderReels(container) {
             cards.forEach(card => observer.observe(card));
         };
 
-        // 1. Show cached reels INSTANTLY (no black loading screen!)
-        const cachedReels = await ZobblyCache.get('reels');
+        // 1. Show cached reels INSTANTLY (0ms boot snapshot first, then full IndexedDB cache)
+        const bootReels = ZobblyCache.getSync('reels_boot');
         let hadReelsCache = false;
-        if (Array.isArray(cachedReels) && cachedReels.length > 0 && window.currentActiveView === 'reels') {
+        if (Array.isArray(bootReels) && bootReels.length > 0 && window.currentActiveView === 'reels') {
+            hadReelsCache = true;
+            drawReelsList(bootReels);
+        }
+        const cachedReels = await ZobblyCache.get('reels');
+        if (Array.isArray(cachedReels) && cachedReels.length > 0 && window.currentActiveView === 'reels' && !hadReelsCache) {
             hadReelsCache = true;
             drawReelsList(cachedReels);
         }
 
         // 2. Sync fresh reels from server in background (server is truth — purges deleted reels!)
         const freshPosts = await APIService.feed.getAll({ type: 'reels' });
+        ZobblyCache.setSync('reels_boot', freshPosts.slice(0, 20), 20);
         await ZobblyCache.set('reels', freshPosts);
         if (window.currentActiveView !== 'reels') return;
 

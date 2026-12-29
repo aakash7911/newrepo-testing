@@ -3,7 +3,7 @@
 // - Images & Thumbnails: Cache-First (zero re-download on reopen, max 250 entries)
 // - API / Socket.IO: Bypass (managed by ZobblyCache delta sync & hard-delete purge)
 
-const SHELL_CACHE = 'zobbly-shell-v2';
+const SHELL_CACHE = 'zobbly-shell-v3';
 const MEDIA_CACHE = 'zobbly-media-v1';
 const MAX_MEDIA_ENTRIES = 250;
 
@@ -99,8 +99,28 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // 2. App Shell & same-origin static files: Stale-While-Revalidate (0ms launch)
     const isSameOrigin = url.origin === self.location.origin;
+
+    // 2. HTML navigation / index.html: Network-First (never trap users on stale UI versions!)
+    const isHtml = request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html');
+    if (isSameOrigin && isHtml) {
+        event.respondWith(
+            caches.open(SHELL_CACHE).then(async (cache) => {
+                try {
+                    const response = await fetch(request);
+                    if (response && response.ok) {
+                        cache.put(request, response.clone()).catch(() => {});
+                    }
+                    return response;
+                } catch (e) {
+                    return (await cache.match(request)) || (await cache.match('./index.html')) || Response.error();
+                }
+            })
+        );
+        return;
+    }
+
+    // 3. Versioned JS/CSS & static CDN assets: Stale-While-Revalidate (0ms launch)
     const isStaticCdn = url.hostname.includes('cdnjs.cloudflare.com') || url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com');
     if (isSameOrigin || isStaticCdn) {
         event.respondWith(
